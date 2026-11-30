@@ -225,6 +225,7 @@ async fn pooled_standings_seed_new_and_reset_drafts_without_stored_ranks() {
             assert_eq!(state.high_seed, higher.id);
             let stale = Draft {
                 high_seed: lower.id,
+                bracket_seeded: false,
                 went_first: Some(true),
                 skipped_bans: 1,
                 settings: HashMap::from_iter([(Cow::Borrowed("pick1"), Cow::Borrowed("mcboss"))]),

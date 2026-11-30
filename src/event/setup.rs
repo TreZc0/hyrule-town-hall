@@ -600,6 +600,11 @@ async fn setup_form(
 
 
 
+                        : form_field("startgg_bracket_draft_seeding", &mut errors, html! {
+                            input(type = "checkbox", id = "startgg_bracket_draft_seeding", name = "startgg_bracket_draft_seeding", checked? = ctx.field_value("startgg_bracket_draft_seeding").map_or(ctx.field_value("display_name").is_none() && event.startgg_bracket_draft_seeding, |value| value == "on"));
+                            : help::label("startgg_bracket_draft_seeding", "Use start.gg bracket seeds for draft priority in elimination matches");
+                        });
+
                         : form_field("startgg_double_rr", &mut errors, html! {
                             input(type = "checkbox", id = "startgg_double_rr", name = "startgg_double_rr", checked? = ctx.field_value("startgg_double_rr").map_or(event.startgg_double_rr, |value| value == "on"));
                             : help::label("startgg_double_rr", "start.gg double round-robin mode");
@@ -868,6 +873,7 @@ pub(crate) struct SetupForm {
     is_custom_goal: bool,
     startgg_double_rr: bool,
     startgg_rr_play_all: bool,
+    startgg_bracket_draft_seeding: bool,
     is_live_event: bool,
     seed_gen_type: Option<String>,
     seed_config: Option<String>,
@@ -1456,7 +1462,7 @@ pub(crate) async fn post(
                     preroll_mode = $45, spoiler_unlock = $46, is_custom_goal = $47,
                     fpa_enabled = $48, swiss_standings = $49, rando_version = $50,
                     is_live_event = $51, seed_gen_type = $52, seed_config = $53,
-                    startgg_rr_play_all = $54
+                    startgg_rr_play_all = $54, startgg_bracket_draft_seeding = $55
                 WHERE series = $32 AND event = $33
             "#,
                 value.display_name,
@@ -1513,6 +1519,7 @@ pub(crate) async fn post(
                 seed_gen_type,
                 seed_config_json as _,
                 value.startgg_rr_play_all,
+                value.startgg_bracket_draft_seeding,
             ).execute(&mut *transaction).await?;
 
             mirror_twwr_permalink(&mut transaction, event_data.series, &event_data.event).await?;

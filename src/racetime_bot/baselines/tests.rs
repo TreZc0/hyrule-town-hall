@@ -276,6 +276,7 @@ async fn all_six_drafts_select_current_game_and_leave_rr_decider_unused() {
         for second in ["a", "b", "c"].into_iter().filter(|s| *s != first) {
             let mut state = Draft {
                 high_seed: 1_i64.into(),
+                bracket_seeded: false,
                 went_first: None,
                 skipped_bans: 0,
                 settings: draft::Picks::new(),

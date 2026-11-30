@@ -600,6 +600,7 @@ impl seed_gen_type::SeedGenType {
                     [preset] if preset == "draft" => return Ok(SeedCommandParseResult::StartDraft {
                         new_state: Draft {
                             high_seed: Id::dummy(),
+                            bracket_seeded: false,
                             went_first: None,
                             skipped_bans: 0,
                             settings: HashMap::default(),
@@ -618,6 +619,7 @@ impl seed_gen_type::SeedGenType {
                     [preset, lite] if preset == "draft" => return Ok(SeedCommandParseResult::StartDraft {
                         new_state: Draft {
                             high_seed: Id::dummy(),
+                            bracket_seeded: false,
                             went_first: None,
                             skipped_bans: 0,
                             settings: collect![as HashMap<_, _>: Cow::Borrowed("preset") => Cow::Borrowed(if lite == "lite" { "lite" } else { "league" })],
@@ -7745,7 +7747,7 @@ impl RaceHandler<GlobalState> for Handler {
                         if args.as_slice() == ["draft"] && event_draft_kind.is_some() {
                             let unlock_spoiler_log = self.effective_unlock_spoiler_log(false);
                             *state = RaceState::Draft {
-                                state: Draft { high_seed: Id::dummy(), went_first: None, skipped_bans: 0, settings: HashMap::default() },
+                                state: Draft { high_seed: Id::dummy(), bracket_seeded: false, went_first: None, skipped_bans: 0, settings: HashMap::default() },
                                 unlock_spoiler_log,
                             };
                             self.advance_draft(ctx, &state).await?;

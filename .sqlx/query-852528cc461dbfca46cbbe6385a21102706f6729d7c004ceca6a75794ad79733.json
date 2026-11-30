@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT url AS \"url!\", startgg_bracket_draft_seeding\n                FROM events\n                WHERE auto_import AND (end_time IS NULL OR end_time > NOW()) AND url IS NOT NULL\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "url!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "startgg_bracket_draft_seeding",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "852528cc461dbfca46cbbe6385a21102706f6729d7c004ceca6a75794ad79733"
+}

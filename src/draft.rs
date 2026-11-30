@@ -357,6 +357,7 @@ mod configured_draft_tests {
         kind.validate().unwrap();
         let mut draft = Draft {
             high_seed: 1_i64.into(),
+            bracket_seeded: false,
             went_first: None,
             skipped_bans: 0,
             settings: Picks::new(),
@@ -479,6 +480,7 @@ mod configured_draft_tests {
         }))).unwrap();
         let mut draft = Draft {
             high_seed: 1_i64.into(),
+            bracket_seeded: false,
             went_first: None,
             skipped_bans: 0,
             settings: Picks::new(),
@@ -728,6 +730,9 @@ pub(crate) enum Action {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Draft {
     pub(crate) high_seed: Id<Teams>,
+    /// The importer resolved this draft's high seed from its start.gg phase.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) bracket_seeded: bool,
     pub(crate) went_first: Option<bool>,
     #[serde(default)]
     pub(crate) skipped_bans: u8,
@@ -942,7 +947,10 @@ impl Draft {
         event: &event::Data<'_>,
         teams: [&team::Team; 2],
     ) -> Result<Self, cal::Error> {
-        if kind.uses_button_draft() && event.qualifier_mode == "pooled_by_mode" {
+        if !self.bracket_seeded
+            && kind.uses_button_draft()
+            && event.qualifier_mode == "pooled_by_mode"
+        {
             // A series-wide reset also repairs drafts imported before pooled
             // standings were used for seeding. Other draft formats may give the
             // previous game's loser priority, which a reset must preserve.
@@ -952,7 +960,10 @@ impl Draft {
                 .into_iter()
                 .find(|team| team.id != self.high_seed)
                 .ok_or(sqlx::Error::RowNotFound)?;
-            Ok(Self::for_next_game(transaction, kind, self.high_seed, low_seed.id).await?)
+            Ok(Self {
+                bracket_seeded: self.bracket_seeded,
+                ..Self::for_next_game(transaction, kind, self.high_seed, low_seed.id).await?
+            })
         }
     }
 
@@ -964,6 +975,7 @@ impl Draft {
     ) -> sqlx::Result<Self> {
         Ok(Self {
             high_seed: loser,
+            bracket_seeded: false,
             went_first: None,
             skipped_bans: 0,
             settings: match kind {

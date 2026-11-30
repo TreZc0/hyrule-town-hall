@@ -437,6 +437,7 @@ pub(crate) async fn preload_event_sets(
     http_client: &reqwest::Client,
     config: &Config,
     event_slug: &str,
+    include_phase_seeds: bool,
 ) -> Result<(), Error> {
     let mut page = 1;
     loop {
@@ -446,6 +447,7 @@ pub(crate) async fn preload_event_sets(
             event_sets_query::Variables {
                 event_slug: event_slug.to_owned(),
                 page,
+                include_phase_seeds,
             },
         )
         .await?;
@@ -478,6 +480,8 @@ pub(crate) enum ImportSkipReason {
     Resigned,
     Slots,
     SetGamesType,
+    MissingBracketType,
+    InvalidPhaseSeeds,
 }
 
 impl fmt::Display for ImportSkipReason {
@@ -487,7 +491,108 @@ impl fmt::Display for ImportSkipReason {
             Self::Preview => write!(f, "is a preview"),
             Self::Resigned => write!(f, "includes a resigned entrant"),
             Self::Slots => write!(f, "no match on slots"),
+            Self::MissingBracketType => write!(f, "start.gg bracket type is missing"),
+            Self::InvalidPhaseSeeds => write!(f, "requires two distinct, positive entrant seeds in this start.gg phase"),
             Self::SetGamesType => write!(f, "unknown games type"),
+        }
+    }
+}
+
+enum ImportDraftSeeding {
+    EventDefault(Option<[i64; 2]>),
+    Bracket { first_slot_is_higher: bool },
+}
+
+impl ImportDraftSeeding {
+    fn from_slots(
+        use_bracket_seeds: bool,
+        group: Option<&event_sets_query::EventSetsQueryEventSetsNodesPhaseGroup>,
+        entrants: [&event_sets_query::EventSetsQueryEventSetsNodesSlotsEntrant; 2],
+    ) -> Result<Self, ImportSkipReason> {
+        use event_sets_query::BracketType;
+        if use_bracket_seeds {
+            let group = group.ok_or(ImportSkipReason::MissingBracketType)?;
+            let bracket_type = group
+                .bracket_type
+                .as_ref()
+                .ok_or(ImportSkipReason::MissingBracketType)?;
+            if matches!(
+                bracket_type,
+                BracketType::SINGLE_ELIMINATION
+                    | BracketType::DOUBLE_ELIMINATION
+                    | BracketType::ELIMINATION_ROUNDS
+            ) {
+                let phase_id = group
+                    .phase
+                    .as_ref()
+                    .and_then(|phase| phase.id.as_ref())
+                    .ok_or(ImportSkipReason::InvalidPhaseSeeds)?;
+                let ranks = entrants.map(|entrant| {
+                    entrant
+                        .seeds
+                        .as_ref()?
+                        .iter()
+                        .flatten()
+                        .filter(|seed| {
+                            seed.phase.as_ref().and_then(|phase| phase.id.as_ref())
+                                == Some(phase_id)
+                        })
+                        .exactly_one()
+                        .ok()?
+                        .seed_num
+                        .filter(|rank| *rank > 0)
+                });
+                return match ranks {
+                    [Some(first), Some(second)] if first != second => Ok(Self::Bracket {
+                        first_slot_is_higher: first < second,
+                    }),
+                    _ => Err(ImportSkipReason::InvalidPhaseSeeds),
+                };
+            }
+        }
+        Ok(Self::EventDefault(
+            entrants[0]
+                .initial_seed_num
+                .zip(entrants[1].initial_seed_num)
+                .map(|(a, b)| [a, b]),
+        ))
+    }
+
+    async fn draft(
+        self,
+        transaction: &mut Transaction<'_, Postgres>,
+        http_client: &reqwest::Client,
+        kind: &draft::Kind,
+        event: &event::Data<'_>,
+        phase: Option<&str>,
+        teams: [&Team; 2],
+    ) -> Result<Draft, cal::Error> {
+        match self {
+            Self::EventDefault(fallback) => {
+                Draft::for_game1_with_seed_fallback(
+                    transaction,
+                    http_client,
+                    kind,
+                    event,
+                    phase,
+                    teams,
+                    fallback,
+                )
+                .await
+            }
+            Self::Bracket {
+                first_slot_is_higher,
+            } => {
+                let [high, low] = if first_slot_is_higher {
+                    teams
+                } else {
+                    [teams[1], teams[0]]
+                };
+                Ok(Draft {
+                    bracket_seeded: true,
+                    ..Draft::for_next_game(transaction, kind, high.id, low.id).await?
+                })
+            }
         }
     }
 }
@@ -536,7 +641,8 @@ pub(crate) async fn races_to_import(
         pool: Option<String>,
         team1: Team,
         team2: Team,
-        seed_fallback: Option<[i64; 2]>,
+        seeding: ImportDraftSeeding,
+        draft_kind: Option<&draft::Kind>,
         set_games_type: Option<i64>,
         total_games: Option<i64>,
         best_of: Option<i64>,
@@ -635,8 +741,8 @@ pub(crate) async fn races_to_import(
             schedule_updated_at: None,
             fpa_invoked: false,
             breaks_used: false,
-            draft: if let Some(draft_kind) = event.draft_kind() {
-                Some(Draft::for_game1_with_seed_fallback(&mut *transaction, http_client, &draft_kind, event, phase.as_deref(), [&team1, &team2], seed_fallback).await?)
+            draft: if let Some(draft_kind) = draft_kind {
+                Some(seeding.draft(transaction, http_client, draft_kind, event, phase.as_deref(), [&team1, &team2]).await?)
             } else {
                 None
             },
@@ -695,6 +801,7 @@ pub(crate) async fn races_to_import(
             event_sets_query::Variables {
                 event_slug: event_slug.to_owned(),
                 page,
+                include_phase_seeds: event.startgg_bracket_draft_seeding,
             },
         )
         .await?;
@@ -719,6 +826,7 @@ pub(crate) async fn races_to_import(
                 "Matching teams and preparing races from start.gg page {page} of {total_pages}…"
             ));
         }
+        let draft_kind = event.draft_kind();
         for set in sets.into_iter().filter_map(identity) {
             let event_sets_query::EventSetsQueryEventSetsNodes {
                 id: Some(id),
@@ -737,26 +845,28 @@ pub(crate) async fn races_to_import(
             } else if existing_sets.contains(&id) {
                 skips.push((id, ImportSkipReason::Exists));
             } else if let [
-                Some(event_sets_query::EventSetsQueryEventSetsNodesSlots {
-                    entrant:
-                        Some(event_sets_query::EventSetsQueryEventSetsNodesSlotsEntrant {
-                            id: Some(ref team1),
-                            initial_seed_num: seed1,
-                        }),
-                }),
-                Some(event_sets_query::EventSetsQueryEventSetsNodesSlots {
-                    entrant:
-                        Some(event_sets_query::EventSetsQueryEventSetsNodesSlotsEntrant {
-                            id: Some(ref team2),
-                            initial_seed_num: seed2,
-                        }),
-                }),
-            ] = *slots
-            {
+                Some(event_sets_query::EventSetsQueryEventSetsNodesSlots { entrant: Some(first) }),
+                Some(event_sets_query::EventSetsQueryEventSetsNodesSlots { entrant: Some(second) }),
+            ] = slots.as_slice() {
+                let (Some(team1), Some(team2)) = (&first.id, &second.id) else {
+                    skips.push((id, ImportSkipReason::Slots));
+                    continue;
+                };
                 if resigned_entrants.contains(team1) || resigned_entrants.contains(team2) {
                     skips.push((id, ImportSkipReason::Resigned));
                     continue;
                 }
+                let seeding = match ImportDraftSeeding::from_slots(
+                    event.startgg_bracket_draft_seeding && draft_kind.is_some(),
+                    phase_group.as_ref(),
+                    [first, second],
+                ) {
+                    Ok(seeding) => seeding,
+                    Err(reason) => {
+                        skips.push((id, reason));
+                        continue;
+                    }
+                };
                 // Entrants recur across rounds. Resolve each linked team once per import.
                 async fn team_for_entrant(
                     transaction: &mut Transaction<'_, Postgres>,
@@ -804,7 +914,7 @@ pub(crate) async fn races_to_import(
                          }| phase.as_ref(),
                     )
                     .and_then(
-                        |event_sets_query::EventSetsQueryEventSetsNodesPhaseGroupPhase { name }| {
+                        |event_sets_query::EventSetsQueryEventSetsNodesPhaseGroupPhase { name, .. }| {
                             name.clone()
                         },
                     );
@@ -832,7 +942,8 @@ pub(crate) async fn races_to_import(
                     pool,
                     team1,
                     team2,
-                    seed1.zip(seed2).map(|(seed1, seed2)| [seed1, seed2]),
+                    seeding,
+                    draft_kind.as_ref(),
                     set_games_type,
                     total_games,
                     best_of,
@@ -1388,6 +1499,9 @@ pub(crate) async fn swiss_standings(
 }
 
 #[cfg(test)]
+mod bracket_seeding_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{HashMap, SwissRecord, apply_swiss_set};
 
@@ -1396,6 +1510,7 @@ mod tests {
         use super::*;
         let target = event_sets_query::Variables {
             event_slug: "test/import-target".to_owned(),
+            include_phase_seeds: false,
             page: 1,
         };
         let target_page2 = event_sets_query::Variables {
@@ -1404,6 +1519,7 @@ mod tests {
         };
         let other = event_sets_query::Variables {
             event_slug: "test/import-other".to_owned(),
+            include_phase_seeds: false,
             page: 1,
         };
         let reserved = Instant::now() + RATE_LIMIT;

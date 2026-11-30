@@ -6214,9 +6214,9 @@ async fn auto_import_races_inner(
         // only warms the query cache, so it cannot race to create duplicate scheduling threads.
         let startgg_event_slugs = {
             let mut transaction = db_pool.begin().await?;
-            let urls = sqlx::query_scalar!(
+            let events = sqlx::query!(
                 r#"
-                SELECT url AS "url!"
+                SELECT url AS "url!", startgg_bracket_draft_seeding
                 FROM events
                 WHERE auto_import AND (end_time IS NULL OR end_time > NOW()) AND url IS NOT NULL
             "#
@@ -6224,16 +6224,16 @@ async fn auto_import_races_inner(
             .fetch_all(&mut *transaction)
             .await?;
             transaction.commit().await?;
-            urls.into_iter()
-                .map(|url| Url::parse(&url))
+            events.into_iter()
+                .map(|row| Url::parse(&row.url).map(|url| (url, row.startgg_bracket_draft_seeding)))
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
-                .filter(|url| matches!(url.host_str(), Some("start.gg" | "www.start.gg")))
-                .map(|url| url.path()[1..].to_owned())
+                .filter(|(url, _)| matches!(url.host_str(), Some("start.gg" | "www.start.gg")))
+                .map(|(url, phase_seeds)| (url.path()[1..].to_owned(), phase_seeds))
                 .collect::<HashSet<_>>()
         };
-        for event_slug in startgg_event_slugs {
-            startgg::preload_event_sets(&http_client, &config, &event_slug).await?;
+        for (event_slug, phase_seeds) in startgg_event_slugs {
+            startgg::preload_event_sets(&http_client, &config, &event_slug, phase_seeds).await?;
         }
 
         lock!(race_import_lock = race_import_lock; {

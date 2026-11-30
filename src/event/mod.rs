@@ -231,6 +231,7 @@ pub(crate) struct Data<'a> {
     pub(crate) swiss_standings: bool,
     pub(crate) startgg_double_rr: bool,
     pub(crate) startgg_rr_play_all: bool,
+    pub(crate) startgg_bracket_draft_seeding: bool,
     pub(crate) discord_events_enabled: bool,
     pub(crate) discord_events_require_restream: bool,
     pub(crate) listed: bool,
@@ -337,6 +338,7 @@ impl<'a> Data<'a> {
             swiss_standings,
             startgg_double_rr,
             startgg_rr_play_all,
+            startgg_bracket_draft_seeding,
             discord_events_enabled,
             discord_events_require_restream,
             listed,
@@ -415,6 +417,7 @@ impl<'a> Data<'a> {
                 swiss_standings: row.swiss_standings,
                 startgg_double_rr: row.startgg_double_rr,
                 startgg_rr_play_all: row.startgg_rr_play_all,
+                startgg_bracket_draft_seeding: row.startgg_bracket_draft_seeding,
                 discord_events_enabled: row.discord_events_enabled,
                 discord_events_require_restream: row.discord_events_require_restream,
                 series, event,
@@ -509,6 +512,7 @@ impl<'a> Data<'a> {
             (Series::Multiworld, "3") => mw::s3_chests(
                 &Draft {
                     high_seed: Id::dummy(), // Draft::complete_randomly doesn't check for active team
+                    bracket_seeded: false,
                     went_first: None,
                     skipped_bans: 0,
                     settings: HashMap::default(),

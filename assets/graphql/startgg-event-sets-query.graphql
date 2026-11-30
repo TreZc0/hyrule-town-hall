@@ -1,4 +1,4 @@
-query EventSetsQuery($event_slug: String!, $page: Int!) {
+query EventSetsQuery($event_slug: String!, $page: Int!, $includePhaseSeeds: Boolean!) {
   event(slug: $event_slug) {
     sets(page: $page) {
       pageInfo {
@@ -10,6 +10,7 @@ query EventSetsQuery($event_slug: String!, $page: Int!) {
           bracketType
           displayIdentifier
           phase {
+            id
             name
           }
           rounds {
@@ -22,6 +23,10 @@ query EventSetsQuery($event_slug: String!, $page: Int!) {
           entrant {
             id
             initialSeedNum
+            seeds @include(if: $includePhaseSeeds) {
+              phase { id }
+              seedNum
+            }
           }
         }
         setGamesType

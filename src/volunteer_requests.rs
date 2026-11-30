@@ -1319,6 +1319,7 @@ mod tests {
         race.game = Some(1);
         race.draft = Some(Draft {
             high_seed: 1_i64.into(),
+            bracket_seeded: false,
             went_first: None,
             skipped_bans: 0,
             settings: HashMap::from([
