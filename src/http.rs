@@ -1013,6 +1013,7 @@ pub(crate) async fn rocket(
             cal::import_races_status,
             cal::practice_seed,
             cal::detail::race_detail,
+            cal::detail::add_missing_vod,
             cal::edit_race,
             cal::edit_race_post,
             cal::add_file_hash,
@@ -1295,4 +1296,74 @@ pub(crate) async fn rocket(
     .manage(api::schema(pool, discord_ctx))
     .manage(seed_metadata)
     .manage(ootr_api_client))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn production_routes_ignite_together() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let oauth = serde_json::json!({"clientID": "test", "clientSecret": "test"});
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "challonge": oauth,
+            "challongeApiKey": "test",
+            "discord": {"clientID": "1", "clientSecret": "test", "botToken": "test"},
+            "leagueApiKey": "test",
+            "ootrApiKey": "test",
+            "ootrApiKeyEncryption": "test",
+            "racetimeBot": oauth,
+            "racetimeOAuth": oauth,
+            "secretKey": BASE64.encode([42_u8; 64]),
+            "startgg": "test",
+            "startggOAuth": oauth
+        }))
+        .unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1/unused")
+            .unwrap();
+        let client = reqwest::Client::new();
+        let discord = RwFuture::new(std::future::pending::<DiscordCtx>());
+        let metadata = Arc::default();
+        let ootr = Arc::new(ootr_web::ApiClient::new(
+            client.clone(),
+            config.ootr_api_key.clone(),
+            config.ootr_api_key_encryption.clone(),
+        ));
+        let global_state = racetime_bot::GlobalState::new(
+            Arc::default(),
+            Arc::default(),
+            config.racetime_bot.clone(),
+            pool.clone(),
+            client.clone(),
+            client.clone(),
+            config.league_api_key.clone(),
+            config.startgg.clone(),
+            Arc::clone(&ootr),
+            discord.clone(),
+            Arc::default(),
+            Arc::clone(&metadata),
+            None,
+            None,
+        )
+        .await;
+        // Ignite the same mounts as the server, without opening a listening socket.
+        let app = rocket(pool, discord, client, config, 0, metadata, ootr)
+            .await
+            .unwrap()
+            .manage(Arc::new(global_state))
+            .manage(event::PracticeSeeds::default())
+            .manage(cal::RaceImportJobs::default())
+            .ignite()
+            .await
+            .expect("the full application router must pass Rocket's startup checks");
+        assert!(
+            app.routes().any(|route| {
+                route.method == Some(rocket::http::Method::Post)
+                    && route.uri == "/event/<series>/<event>/races/<id>/vod"
+            }),
+            "the organizer VOD endpoint must be mounted"
+        );
+    }
 }

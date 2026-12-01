@@ -35,6 +35,7 @@ mod async_visibility_tests;
 mod custom_mode_tests;
 pub(crate) mod detail;
 mod scheduling_order;
+mod vods;
 
 fn room_open_lead_time(
     kind: EventKind,
@@ -4575,30 +4576,7 @@ pub(crate) async fn race_table(
             (id, team.to_html_with_single_member(member, false).0)
         })
         .collect::<HashMap<_, _>>();
-    let mut player_video_urls = HashMap::<Id<Races>, Vec<(String, Url)>>::new();
-    if !displayed_race_ids.is_empty() {
-        for row in sqlx::query!(
-            r#"SELECT
-                rpv.race AS "race: Id<Races>",
-                rpv.video,
-                CASE u.display_source
-                    WHEN 'racetime' THEN u.racetime_display_name
-                    WHEN 'discord' THEN u.discord_display_name
-                END AS "player_name!"
-            FROM race_player_videos rpv
-            JOIN users u ON u.id = rpv.player
-            WHERE rpv.race = ANY($1)"#,
-            &displayed_race_ids
-        )
-        .fetch_all(&mut **transaction)
-        .await?
-        {
-            player_video_urls
-                .entry(row.race)
-                .or_default()
-                .push((row.player_name, row.video.parse()?));
-        }
-    }
+    let player_vods = vods::for_races(transaction, &displayed_race_ids).await?;
     #[derive(Clone, Copy, Default)]
     struct VolunteerAccess {
         is_organizer: bool,
@@ -4898,8 +4876,9 @@ pub(crate) async fn race_table(
                                         a(class = "favicon", title = "multistream", href = multistream_url.to_string(), target = "_blank") : favicon(&multistream_url);
                                     }
                                 }
-                                @for (player_name, video_url) in player_video_urls.get(&race.id).into_iter().flatten() {
-                                    a(class = "favicon", title = format!("{player_name}'s vod"), href = video_url.to_string(), target = "_blank") : favicon(video_url);
+                                @for (player_name, video_url) in player_vods.get(&race.id).into_iter().flat_map(|vods| &vods.videos) {
+                                    @let label = format!("{player_name}'s VOD");
+                                    a(class = "favicon", title = &label, aria_label = &label, href = video_url.as_str(), target = "_blank") : favicon(video_url);
                                 }
                                 @if let Some(startgg_url) = race.startgg_set_url()? {
                                     a(class = "favicon", title = "start.gg set", href = startgg_url.to_string(), target = "_blank") : favicon(&startgg_url);

@@ -161,6 +161,7 @@ mod tests {
             practice_seed,
             edit_race,
             add_file_hash,
+            add_missing_vod,
         ];
         for (index, route) in routes.iter().enumerate() {
             for other in &routes[index + 1..] {
@@ -179,38 +180,6 @@ mod tests {
             );
         }
     }
-
-    #[tokio::test]
-    async fn race_detail_and_named_race_routes_ignite_together() {
-        // Only ignition is exercised: no real credentials, database, or Discord connection.
-        let oauth = serde_json::json!({"clientID": "test", "clientSecret": "test"});
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "challonge": oauth,
-            "challongeApiKey": "test",
-            "discord": {"clientID": "1", "clientSecret": "test", "botToken": "test"},
-            "leagueApiKey": "test",
-            "ootrApiKey": "test",
-            "ootrApiKeyEncryption": "test",
-            "racetimeBot": oauth,
-            "racetimeOAuth": oauth,
-            "secretKey": "test",
-            "startgg": "test",
-            "startggOAuth": oauth
-        }))
-        .unwrap();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused:unused@127.0.0.1/unused")
-            .unwrap();
-        rocket::build()
-            .manage(pool)
-            .manage(config)
-            .manage(reqwest::Client::new())
-            .manage(RwFuture::new(std::future::pending::<DiscordCtx>()))
-            .mount("/", rocket::routes![race_detail, create_race, import_races])
-            .ignite()
-            .await
-            .expect("race detail must coexist with /races/new and /races/import at startup");
-    }
 }
 
 // Rocket gives both this dynamic path and /races/import the same default rank.
@@ -220,6 +189,7 @@ pub(crate) async fn race_detail(
     pool: &State<PgPool>,
     http_client: &State<reqwest::Client>,
     me: Option<User>,
+    csrf: Option<CsrfToken>,
     uri: Origin<'_>,
     series: Series,
     event: &str,
@@ -337,6 +307,15 @@ pub(crate) async fn race_detail(
     // Schedules are public; private room URLs still go through Race::rooms().
     let parts = broadcast_race.cal_events().collect::<Vec<_>>();
     let show_seed = race.show_seed(&mut transaction).await?;
+    let vods = vods::for_races(&mut transaction, &[id.into()])
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    let can_add_vod = if let Some(user) = me.as_ref().filter(|_| !vods.missing.is_empty()) {
+        user.is_global_admin() || data.organizers(&mut transaction).await?.contains(user)
+    } else {
+        false
+    };
     let title = race.custom_title.as_deref().unwrap_or("Race details");
     let content = html! {
         : header;
@@ -439,10 +418,13 @@ pub(crate) async fn race_detail(
                     }
                 }
             }
-            @if !broadcasts.is_empty() || multistream.is_some() || !rooms.is_empty() || bracket.is_some() {
-                section(class = "race-detail-section") {
+            @if !broadcasts.is_empty() || multistream.is_some() || !rooms.is_empty() || bracket.is_some() || !vods.videos.is_empty() {
+                section(class = "race-detail-section", id = "watch-links") {
                     h2 : "Watch & links";
                     div(class = "race-detail-links") {
+                        @for (runner, url) in &vods.videos {
+                            a(class = "button", href = url.as_str(), target = "_blank", rel = "noopener noreferrer") : format!("{runner}'s VOD");
+                        }
                         @for (language, url) in &broadcasts {
                             a(class = "button", href = url.as_str(), target = "_blank", rel = "noopener noreferrer") : format!("{language} restream");
                         }
@@ -526,6 +508,31 @@ pub(crate) async fn race_detail(
                     }
                 }
             }
+            @if can_add_vod {
+                details(class = "race-detail-section") {
+                    summary : "Add missing VOD";
+                    form(action = uri!(add_missing_vod(series, event, id)), method = "post") {
+                        : csrf.as_ref();
+                        @if let [(player, name)] = vods.missing.as_slice() {
+                            input(type = "hidden", name = "player", value = player.to_string());
+                            p { label(for = "vod-url") : format!("VOD URL for {name}"); }
+                        } else {
+                            p {
+                                label(for = "vod-runner") : "Runner ";
+                                select(id = "vod-runner", name = "player", required) {
+                                    option(value = "", selected, disabled) : "Choose a runner";
+                                    @for (player, name) in &vods.missing {
+                                        option(value = player.to_string()) : name;
+                                    }
+                                }
+                            }
+                            p { label(for = "vod-url") : "VOD URL"; }
+                        }
+                        input(type = "url", id = "vod-url", name = "url", required, pattern = "[Hh][Tt][Tt][Pp][Ss]?://.+", title = "Enter an HTTP or HTTPS recording URL", placeholder = "https://…");
+                        button(type = "submit") : "Save VOD";
+                    }
+                }
+            }
         }
         script(src = static_url!("race-detail.js"), defer = "") {}
     };
@@ -538,4 +545,42 @@ pub(crate) async fn race_detail(
         content,
     )
     .await?)
+}
+
+#[derive(FromForm, CsrfForm)]
+pub(crate) struct AddVodForm {
+    #[field(default = String::new())]
+    csrf: String,
+    player: Id<Users>,
+    url: String,
+}
+
+#[rocket::post("/event/<series>/<event>/races/<id>/vod", data = "<form>")]
+pub(crate) async fn add_missing_vod(
+    pool: &State<PgPool>,
+    me: User,
+    csrf: Option<CsrfToken>,
+    series: Series,
+    event: &str,
+    id: Id<Races>,
+    form: Form<Contextual<'_, AddVodForm>>,
+) -> Result<Redirect, StatusOrError<event::Error>> {
+    let mut form = form.into_inner();
+    form.verify(&csrf);
+    let Some(value) = form.value.filter(|_| form.context.errors().next().is_none()) else {
+        return Err(StatusOrError::Status(Status::Forbidden));
+    };
+    let mut transaction = pool.begin().await?;
+    let data = event::Data::new(&mut transaction, series, event)
+        .await?
+        .ok_or(StatusOrError::Status(Status::NotFound))?;
+    if !me.is_global_admin() && !data.organizers(&mut transaction).await?.contains(&me) {
+        return Err(StatusOrError::Status(Status::Forbidden));
+    }
+    let url = vods::web_url(&value.url).ok_or(StatusOrError::Status(Status::UnprocessableEntity))?;
+    if !vods::add_missing(&mut transaction, series, event, id, value.player, &url).await? {
+        return Err(StatusOrError::Status(Status::Conflict));
+    }
+    transaction.commit().await?;
+    Ok(Redirect::to(format!("{}#watch-links", uri!(race_detail(series, event, id)))))
 }
