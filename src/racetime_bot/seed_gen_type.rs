@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use async_proto::Protocol;
 use {
-    crate::cal::Race,
+    crate::{cal::Race, event::stream_delay::StreamDelayChoice},
     itertools::Itertools as _,
     serde::{Deserialize, Serialize},
     sqlx::PgPool,
@@ -170,6 +170,17 @@ pub(crate) enum AlttprDrSource {
     },
 }
 
+impl OwrEventConfig {
+    pub(crate) fn without_stream_delay(mut self, delay_choice: Option<StreamDelayChoice>) -> Self {
+        if let Some(choice) = delay_choice {
+            if let Some(choices) = self.choices.as_object_mut() {
+                choices.remove(choice.key());
+            }
+        }
+        self
+    }
+}
+
 impl SeedGenType {
     /// Parse from DB columns `seed_gen_type VARCHAR(20)` and `seed_config JSONB`.
     ///
@@ -281,15 +292,16 @@ impl SeedGenType {
         round_modes: Option<&HashMap<String, String>>,
         is_async: bool,
         draft_required: bool,
+        delay_choice: Option<StreamDelayChoice>,
     ) -> Option<String> {
         if let Some(config) = super::choice_resolution::config(self) {
             let baseline = config.pending_baseline(race, draft_required);
             if !self.has_display_settings() {
                 return baseline;
             }
-            let display_config = config.for_display(race, draft_required);
+            let display_config = config.for_display(race, draft_required).without_stream_delay(delay_choice);
             let summary = if let Some(snapshot) = super::choice_resolution::read(db_pool, race.id).await.ok()? {
-                snapshot.scheduling_display(is_async, &display_config)
+                snapshot.without_stream_delay(delay_choice).scheduling_display(is_async, &display_config)
             } else {
                 let team_ids = race.teams_opt()?.map(|team| i64::from(team.id)).collect_vec();
                 if team_ids.len() < 2 {
@@ -350,10 +362,12 @@ impl SeedGenType {
         executor: &mut sqlx::PgConnection,
         race: &Race,
         labels: &[(&str, String)],
+        delay_choice: Option<StreamDelayChoice>,
     ) -> Option<String> {
         let config = super::choice_resolution::config(self)?;
-        let config = config.for_display(race, race.draft.is_some());
+        let config = config.for_display(race, race.draft.is_some()).without_stream_delay(delay_choice);
         if let Some(snapshot) = super::choice_resolution::read(&mut *executor, race.id).await.ok().flatten() {
+            let snapshot = snapshot.without_stream_delay(delay_choice);
             // This table is public, including while another async part is still pending.
             return Some(if race.is_ended() {
                 snapshot.display_for_config(false, &config)

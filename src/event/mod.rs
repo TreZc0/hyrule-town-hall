@@ -808,6 +808,28 @@ impl<'a> Data<'a> {
         Ok(buf)
     }
 
+    pub(crate) async fn is_restream_coordinator(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        user: &User,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM restreamers
+                WHERE series = $1 AND event = $2 AND restreamer = $3
+            ) OR EXISTS (
+                SELECT 1 FROM game_series gs
+                JOIN game_restreamers gr ON gr.game_id = gs.game_id
+                WHERE gs.series = $1 AND gr.restreamer = $3
+            )",
+        )
+        .bind(self.series.to_string())
+        .bind(&*self.event)
+        .bind(i64::from(user.id))
+        .fetch_one(&mut **transaction)
+        .await
+    }
+
     pub(crate) async fn restreamers(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
@@ -1475,37 +1497,49 @@ pub(crate) async fn info(
     .await?)
 }
 
-async fn team_has_active_race(
+async fn team_choice_races(
     transaction: &mut Transaction<'_, Postgres>,
     series: Series,
     event: &str,
     team: Id<Teams>,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar::<_, bool>(
+) -> sqlx::Result<(bool, bool)> {
+    sqlx::query_as(
         r#"
-        SELECT EXISTS (
-            SELECT 1
-            FROM races r
-            WHERE r.series = $1
-              AND r.event = $2
-              AND (
-                  r.team1 = $3 OR r.team2 = $3 OR r.team3 = $3
-                  OR EXISTS (
-                      SELECT 1 FROM race_entrants re
-                      WHERE re.race = r.id AND re.team = $3
-                  )
-              )
-              AND r.scheduling_thread IS NOT NULL
-              AND r.end_time IS NULL
-              AND NOT r.ignored
-        )
-    "#,
+        SELECT COALESCE(bool_or(r.scheduling_thread IS NOT NULL), FALSE),
+               COALESCE(bool_or(r.start IS NOT NULL), FALSE)
+        FROM races r
+        WHERE r.series = $1 AND r.event = $2 AND r.end_time IS NULL AND NOT r.ignored
+          AND (r.team1 = $3 OR r.team2 = $3 OR r.team3 = $3
+               OR EXISTS (SELECT 1 FROM race_entrants re WHERE re.race = r.id AND re.team = $3))
+        "#,
     )
     .bind(series)
     .bind(event)
     .bind(i64::from(team))
     .fetch_one(&mut **transaction)
     .await
+}
+
+fn signup_choice_locked(
+    key: &str,
+    locked: bool,
+    delay_choice: Option<stream_delay::StreamDelayChoice>,
+    (thread_open, live_scheduled): (bool, bool),
+) -> bool {
+    locked || if delay_choice.is_some_and(|choice| choice.key() == key) {
+        live_scheduled
+    } else {
+        thread_open
+    }
+}
+
+fn any_signup_choice_locked(data: &Data<'_>, races: (bool, bool)) -> bool {
+    let delay_choice = stream_delay::StreamDelayChoice::scheduled_for_event(data);
+    data.enter_flow.as_ref().is_some_and(|flow| flow.iter_requirements().any(|req| match req {
+        enter::Requirement::BooleanChoice { key, locked, .. }
+        | enter::Requirement::RadioChoice { key, locked, .. } => signup_choice_locked(key, *locked, delay_choice, races),
+        _ => false,
+    }))
 }
 
 #[rocket::get("/event/<series>/<event>/races")]
@@ -1543,7 +1577,7 @@ pub(crate) async fn races(
                 }
             };
         let show_restream_consent =
-            is_organizer || data.restreamers(&mut transaction).await?.contains(me);
+            is_organizer || data.is_restream_coordinator(&mut transaction, me).await?;
         let can_edit = show_restream_consent || me.is_archivist;
         (can_create, show_restream_consent, can_edit)
     } else {
@@ -1610,7 +1644,7 @@ pub(crate) async fn races(
             @if any_races_ongoing_or_upcoming {
                 h2 : "Past races";
             }
-            : cal::race_table(&mut transaction, Some(&*discord_ctx.read().await), http_client, &uri, Some(&data), cal::RaceTableOptions { show_multistreams: false, can_edit, show_restream_consent: false, import_ctx: None, concluded_asyncs: &concluded_asyncs }, &past_races, None, None).await?;
+            : cal::race_table(&mut transaction, Some(&*discord_ctx.read().await), http_client, &uri, Some(&data), cal::RaceTableOptions { show_multistreams: false, can_edit, show_restream_consent: false, import_ctx: None, concluded_asyncs: &concluded_asyncs }, &past_races, me.as_ref(), None).await?;
         }
     };
     Ok(page(
@@ -2312,7 +2346,8 @@ async fn status_page(
                         @let ctx = ctx.take_edit();
                         @let mut errors = ctx.errors().collect_vec();
                         @let event_started = data.is_started(&mut transaction).await?;
-                        @let has_active_race = team_has_active_race(&mut transaction, data.series, &data.event, row.id).await?;
+                        @let choice_races = team_choice_races(&mut transaction, data.series, &data.event, row.id).await?;
+                        @let delay_choice = stream_delay::StreamDelayChoice::scheduled_for_event(&data);
                         : full_form(uri!(status_post(data.series, &*data.event)), csrf, html! {
                             : form_field("restream_consent", &mut errors, html! {
                                 input(type = "checkbox", id = "restream_consent", name = "restream_consent", checked? = ctx.field_value("restream_consent").map_or(row.restream_consent, |value| value == "on"));
@@ -2329,13 +2364,13 @@ async fn status_page(
                                     @match item {
                                         enter::FlowDisplayItem::Section { section, depth } => : enter::section_heading(section, depth);
                                         enter::FlowDisplayItem::Requirement(requirement) => {
-                                        @if let enter::Requirement::BooleanChoice { key, label, prompt, locked } = requirement {
+                                        @if let enter::Requirement::BooleanChoice { key, label, prompt, locked, .. } = requirement {
                                         @let field_name = format!("custom_choices[{key}]");
                                         @let field_id_yes = format!("custom_choices[{key}]-yes");
                                         @let field_id_no = format!("custom_choices[{key}]-no");
                                         @let yes_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "yes"), |value| value == "yes");
                                         @let no_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "no"), |value| value == "no");
-                                        @let is_locked = has_active_race || *locked;
+                                        @let is_locked = signup_choice_locked(key, *locked, delay_choice, choice_races);
                                         : form_field(&field_name, &mut errors, html! {
                                             label(for = &field_name) : prompt.as_ref().unwrap_or(label);
                                             br;
@@ -2345,7 +2380,7 @@ async fn status_page(
                                             label(for = &field_id_no) : "No";
                                         });
                                     }
-                                    @if let enter::Requirement::RadioChoice { key, label, prompt, locked } = requirement {
+                                    @if let enter::Requirement::RadioChoice { key, label, prompt, locked, .. } = requirement {
                                         @let field_name = format!("custom_choices[{key}]");
                                         @let field_id_never = format!("custom_choices[{key}]-never");
                                         @let field_id_random = format!("custom_choices[{key}]-random");
@@ -2353,7 +2388,7 @@ async fn status_page(
                                         @let never_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "never"), |value| value == "never");
                                         @let random_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "random"), |value| value == "random");
                                         @let always_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "always"), |value| value == "always");
-                                        @let is_locked = has_active_race || *locked;
+                                        @let is_locked = signup_choice_locked(key, *locked, delay_choice, choice_races);
                                         : form_field(&field_name, &mut errors, html! {
                                             label(for = &field_name) : prompt.as_ref().unwrap_or(label);
                                             br;
@@ -2519,6 +2554,7 @@ pub(crate) struct StatusForm {
 
 #[rocket::post("/event/<series>/<event>/status", data = "<form>")]
 pub(crate) async fn status_post(
+    discord_ctx: &State<RwFuture<DiscordCtx>>,
     pool: &State<PgPool>,
     http_client: &State<reqwest::Client>,
     me: User,
@@ -2537,6 +2573,10 @@ pub(crate) async fn status_post(
     if data.is_ended() {
         form.context
             .push_error(form::Error::validation("This event has already ended."));
+    }
+    let delay_choice = stream_delay::StreamDelayChoice::scheduled_for_event(&data);
+    if delay_choice.is_some() {
+        stream_delay::lock_event(&mut transaction, data.series, &data.event).await?;
     }
     let row = sqlx::query!(r#"SELECT id AS "id: Id<Teams>", restream_consent, custom_choices AS "custom_choices: Json<HashMap<String, String>>" FROM teams, team_members WHERE
         id = team
@@ -2575,15 +2615,15 @@ pub(crate) async fn status_post(
                 .await?,
             )
         } else {
-            let has_active_race =
-                team_has_active_race(&mut transaction, data.series, &data.event, row.id).await?;
+            let choice_races =
+                team_choice_races(&mut transaction, data.series, &data.event, row.id).await?;
             let mut merged_choices = value.custom_choices.clone();
             if let Some(ref enter_flow) = data.enter_flow {
                 for req in enter_flow.iter_requirements() {
                     match req {
                         enter::Requirement::BooleanChoice { key, locked, .. }
                         | enter::Requirement::RadioChoice { key, locked, .. } => {
-                            if has_active_race || *locked {
+                            if signup_choice_locked(key, *locked, delay_choice, choice_races) {
                                 if let Some(existing) = row.custom_choices.0.get(key.as_str()) {
                                     merged_choices.insert(key.clone(), existing.clone());
                                 } else {
@@ -2595,6 +2635,15 @@ pub(crate) async fn status_post(
                     }
                 }
             }
+            let notices = if let Some(choice) = delay_choice.filter(|choice| {
+                row.custom_choices.0.get(choice.key()) != merged_choices.get(choice.key())
+            }) {
+                stream_delay::preference_notices(
+                    &mut transaction, &data, choice, row.id, merged_choices.get(choice.key()).map(String::as_str),
+                ).await?
+            } else {
+                Vec::new()
+            };
             sqlx::query!(
                 "UPDATE teams SET restream_consent = $1, custom_choices = $2 WHERE id = $3",
                 value.restream_consent,
@@ -2604,6 +2653,7 @@ pub(crate) async fn status_post(
             .execute(&mut *transaction)
             .await?;
             transaction.commit().await?;
+            stream_delay::publish_notices(discord_ctx, notices).await;
             RedirectOrContent::Redirect(Redirect::to(uri!(status(series, event))))
         }
     } else {
@@ -3668,16 +3718,8 @@ async fn manage_team_page(
         r#"SELECT restream_consent, custom_choices AS "custom_choices: Json<HashMap<String, String>>" FROM teams WHERE id = $1"#,
         team as _
     ).fetch_one(&mut *transaction).await?;
-    let has_active_race =
-        team_has_active_race(&mut transaction, data.series, &data.event, team).await?;
-    let any_locked = has_active_race
-        || data.enter_flow.as_ref().is_some_and(|ef| {
-            ef.iter_requirements().any(|req| match req {
-                enter::Requirement::BooleanChoice { locked, .. }
-                | enter::Requirement::RadioChoice { locked, .. } => *locked,
-                _ => false,
-            })
-        });
+    let choice_races = team_choice_races(&mut transaction, data.series, &data.event, team).await?;
+    let any_locked = any_signup_choice_locked(&data, choice_races);
 
     Ok(page(transaction, &Some(me), &uri, PageStyle { chests: data.chests().await?, ..PageStyle::default() }, &format!("Manage — {}", data.display_name), html! {
         h2 {
@@ -4002,6 +4044,7 @@ pub(crate) async fn manage_team_post(
 
 #[rocket::post("/event/<series>/<event>/manage/<team>/choices", data = "<form>")]
 pub(crate) async fn manage_team_choices_post(
+    discord_ctx: &State<RwFuture<DiscordCtx>>,
     pool: &State<PgPool>,
     me: User,
     uri: Origin<'_>,
@@ -4024,17 +4067,14 @@ pub(crate) async fn manage_team_choices_post(
         form.context
             .push_error(form::Error::validation("This event has already ended."));
     }
+    let delay_choice = stream_delay::StreamDelayChoice::scheduled_for_event(&data);
+    if delay_choice.is_some() {
+        stream_delay::lock_event(&mut transaction, data.series, &data.event).await?;
+    }
     Ok(if let Some(ref value) = form.value {
-        let has_active_race =
-            team_has_active_race(&mut transaction, data.series, &data.event, team).await?;
-        let any_locked = has_active_race
-            || data.enter_flow.as_ref().is_some_and(|ef| {
-                ef.iter_requirements().any(|req| match req {
-                    enter::Requirement::BooleanChoice { locked, .. }
-                    | enter::Requirement::RadioChoice { locked, .. } => *locked,
-                    _ => false,
-                })
-            });
+        let choice_races = team_choice_races(&mut transaction, data.series, &data.event, team).await?;
+        let any_locked = any_signup_choice_locked(&data, choice_races);
+
         if any_locked && !value.confirm_override {
             form.context.push_error(
                 form::Error::validation(
@@ -4100,6 +4140,13 @@ pub(crate) async fn manage_team_choices_post(
             if !team_in_event {
                 return Err(StatusOrError::Status(Status::NotFound));
             }
+            let notices = if let Some(choice) = delay_choice {
+                stream_delay::preference_notices(
+                    &mut transaction, &data, choice, team, value.custom_choices.get(choice.key()).map(String::as_str),
+                ).await?
+            } else {
+                Vec::new()
+            };
             sqlx::query!(
                 "UPDATE teams SET restream_consent = $1, custom_choices = $2 WHERE id = $3",
                 value.restream_consent,
@@ -4109,6 +4156,7 @@ pub(crate) async fn manage_team_choices_post(
             .execute(&mut *transaction)
             .await?;
             transaction.commit().await?;
+            stream_delay::publish_notices(discord_ctx, notices).await;
             RedirectOrContent::Redirect(Redirect::to(uri!(manage_team(series, event, team))))
         }
     } else {

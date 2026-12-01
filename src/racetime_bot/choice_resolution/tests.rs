@@ -319,7 +319,7 @@ async fn scheduling_without_choices_only_announces_the_baseline() {
     ] {
         let kind = SeedGenType::from_db(Some(slug), Some(&config)).unwrap();
         for is_async in [false, true] {
-            assert_eq!(kind.scheduling_thread_str(&pool, &race, None, is_async, draft_required).await.as_deref(), expected);
+            assert_eq!(kind.scheduling_thread_str(&pool, &race, None, is_async, draft_required, None).await.as_deref(), expected);
         }
     }
 }
@@ -400,13 +400,13 @@ async fn database_timing_retries_concurrency_and_per_game_storage() {
     assert_eq!(pending.iter().map(|(race, ..)| *race).collect_vec(), vec![1]);
     for id in [2_i64, 3] {
         let kind = SeedGenType::Owr { config: fixture(if id == 2 { Timing::RoomOpening } else { Timing::SeedRolling }), build: OwrBuild::Regular };
-        assert_eq!(kind.scheduling_thread_str(&pool, &race(id), None, true, false).await.as_deref(), Some("Random Choice: Option"));
+        assert_eq!(kind.scheduling_thread_str(&pool, &race(id), None, true, false, None).await.as_deref(), Some("Random Choice: Option"));
         let mut connection = pool.acquire().await.unwrap();
-        assert_eq!(kind.settings_display_str(&mut connection, &race(id), &[]).await.as_deref(), Some("Random Choice: No delay, Option"));
+        assert_eq!(kind.settings_display_str(&mut connection, &race(id), &[], None).await.as_deref(), Some("Random Choice: No delay, Option"));
         let mut finished = race(id);
         finished.schedule = RaceSchedule::Live { start: Utc::now(), end: Some(Utc::now()), room: None };
         let expected = read(&pool, finished.id).await.unwrap().unwrap().display(false);
-        assert_eq!(kind.settings_display_str(&mut connection, &finished, &[]).await.as_deref(), Some(expected.as_str()));
+        assert_eq!(kind.settings_display_str(&mut connection, &finished, &[], None).await.as_deref(), Some(expected.as_str()));
     }
     // A concurrent first resolution must also choose only once.
     sqlx::query("INSERT INTO races (id, team1, team2) VALUES (4, 1, 2)")
@@ -416,7 +416,7 @@ async fn database_timing_retries_concurrency_and_per_game_storage() {
     let game4 = race(4);
     let config = fixture(Timing::SeedRolling);
     let kind = SeedGenType::Owr { config: config.clone(), build: OwrBuild::Regular };
-    assert_eq!(kind.scheduling_thread_str(&pool, &game4, None, true, false).await.as_deref(), Some("Random Choice: Option"));
+    assert_eq!(kind.scheduling_thread_str(&pool, &game4, None, true, false, None).await.as_deref(), Some("Random Choice: Option"));
     assert!(read(&pool, game4.id).await.unwrap().is_none());
     let (a, b) = tokio::join!(
         for_seed(&pool, &game4, &config),
@@ -479,9 +479,9 @@ async fn database_timing_retries_concurrency_and_per_game_storage() {
             .all(|enabled| !enabled)
     );
     let mut connection = pool.acquire().await.unwrap();
-    assert_eq!(kind.settings_display_str(&mut connection, &race(5), &[]).await.as_deref(), Some("Agreed on: Use stream delay"));
+    assert_eq!(kind.settings_display_str(&mut connection, &race(5), &[], None).await.as_deref(), Some("Agreed on: Use stream delay"));
     // Later preference edits must not alter the public summary of a saved race.
-    assert_eq!(kind.settings_display_str(&mut connection, &game4, &[]).await.as_deref(), Some("Random Choice: No delay, Option"));
+    assert_eq!(kind.settings_display_str(&mut connection, &game4, &[], None).await.as_deref(), Some("Random Choice: No delay, Option"));
     drop(connection);
     // Base settings still have a tooltip after early seed generation, for both generators.
     let mut base_config = config.clone();
@@ -493,7 +493,7 @@ async fn database_timing_retries_concurrency_and_per_game_storage() {
         value["source"] = json!("mutual_choices");
         let kind = SeedGenType::from_db(Some(slug), Some(&value)).unwrap();
         let mut connection = pool.acquire().await.unwrap();
-        assert_eq!(kind.settings_display_str(&mut connection, &race(7), &[]).await.as_deref(), Some("This match will be played on base settings"));
+        assert_eq!(kind.settings_display_str(&mut connection, &race(7), &[], None).await.as_deref(), Some("This match will be played on base settings"));
     }
     sqlx::query("UPDATE races SET team2 = 3 WHERE id = 4")
         .execute(&pool)

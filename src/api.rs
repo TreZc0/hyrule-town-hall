@@ -145,7 +145,7 @@ impl Guard for EditRace {
         } else {
             let race = cal::Race::from_id(&mut *db, ctx.data_unchecked(), (&self.0).try_into()?).await?;
             let event = race.event(&mut *db).await?;
-            if event.organizers(&mut *db).await?.contains(me) || event.restreamers(&mut *db).await?.contains(me) {
+            if event.organizers(&mut *db).await?.contains(me) || event.is_restream_coordinator(&mut *db, me).await? {
                 Ok(())
             } else {
                 Err("Only archivists, event organizers, and restream coordinators can edit races.".into())

@@ -288,7 +288,7 @@ pub(crate) async fn race_detail(
         .filter(|generator| generator.has_display_settings())
     {
         generator
-            .settings_display_str(&mut transaction, &race, &data.choice_requirements())
+            .settings_display_str(&mut transaction, &race, &data.choice_requirements(), stream_delay::StreamDelayChoice::scheduled_for_event(&data))
             .await
     } else {
         None

@@ -53,6 +53,17 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn without_stream_delay(mut self, choice: Option<event::stream_delay::StreamDelayChoice>) -> Self {
+        if let Some(choice) = choice {
+            if let Some(definitions) = self.definitions.as_object_mut() {
+                definitions.remove(choice.key());
+            }
+            self.preferences.remove(choice.key());
+            self.resolved.remove(choice.key());
+        }
+        self
+    }
+
     /// Describe agreements before reveal without exposing saved random outcomes.
     pub(crate) fn seed_options_description(&self, config: &OwrEventConfig, stage: Timing) -> String {
         if self.visible_at(stage) {
@@ -248,6 +259,7 @@ pub(crate) async fn fixed_rules_for_race(
     race: &Race,
     config: &OwrEventConfig,
     is_async: bool,
+    delay_choice: Option<event::stream_delay::StreamDelayChoice>,
 ) -> sqlx::Result<Option<String>> {
     let mut config = config.clone();
     let preferences = if let Some(snapshot) = read(pool, race.id).await? {
@@ -270,6 +282,9 @@ pub(crate) async fn fixed_rules_for_race(
     let rules = config.choices.as_object().into_iter().flatten()
         .sorted_by_key(|(key, _)| key.as_str())
         .filter_map(|(key, entry)| {
+            if delay_choice.is_some_and(|choice| choice.key() == key) {
+                return None;
+            }
             let value = preferences.get(key).copied().unwrap_or_default();
             if super::choice_entry_affects_seed(Some(entry))
                 || value == ChoiceValue::Random
@@ -415,15 +430,19 @@ pub(crate) async fn for_seed(
     Ok(snapshot)
 }
 
-const PENDING_ANNOUNCEMENTS: &str = "SELECT r.id, r.resolved_settings, r.scheduling_thread, r.game, (e.automated_asyncs OR r.async_start1 IS NOT NULL) FROM races r JOIN events e ON e.series = r.series AND e.event = r.event WHERE r.resolved_settings ? 'resolved' AND NOT COALESCE((r.resolved_settings->>'announced')::boolean, FALSE) AND r.resolved_settings->>'timing' = 'race_creation' AND r.scheduling_thread IS NOT NULL AND NOT r.ignored FOR UPDATE OF r SKIP LOCKED";
+const PENDING_ANNOUNCEMENTS: &str = "SELECT r.id, r.resolved_settings, r.scheduling_thread, r.game, (e.automated_asyncs OR r.async_start1 IS NOT NULL), r.series, r.event FROM races r JOIN events e ON e.series = r.series AND e.event = r.event WHERE r.resolved_settings ? 'resolved' AND NOT COALESCE((r.resolved_settings->>'announced')::boolean, FALSE) AND r.resolved_settings->>'timing' = 'race_creation' AND r.scheduling_thread IS NOT NULL AND NOT r.ignored FOR UPDATE OF r SKIP LOCKED";
 
 /// Only creation-time choices belong in the shared scheduling thread.
 pub(crate) async fn announce_pending(pool: &PgPool, ctx: &DiscordCtx) -> sqlx::Result<()> {
     let mut transaction = pool.begin().await?;
-    let rows = sqlx::query_as::<_, (i64, Json<Snapshot>, i64, Option<i16>, bool)>(
+    let rows = sqlx::query_as::<_, (i64, Json<Snapshot>, i64, Option<i16>, bool, Series, String)>(
         PENDING_ANNOUNCEMENTS
     ).fetch_all(&mut *transaction).await?;
-    for (race, Json(snapshot), thread, game, is_async) in rows {
+    for (race, Json(snapshot), thread, game, is_async, series, event) in rows {
+        let delay_choice = event::Data::new(&mut transaction, series, event).await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+            .as_ref().and_then(event::stream_delay::StreamDelayChoice::scheduled_for_event);
+        let snapshot = snapshot.without_stream_delay(delay_choice);
         let prefix = game
             .map(|game| format!("Game {game}\n"))
             .unwrap_or_default();

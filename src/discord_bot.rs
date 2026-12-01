@@ -4002,7 +4002,14 @@ pub(crate) fn configure_builder(
                                             transaction.rollback().await?;
                                         }
                                         RaceSchedule::Live { .. } => {
+                                            let delay_choice = event::stream_delay::StreamDelayChoice::scheduled_for_event(&event);
+                                            if delay_choice.is_some() {
+                                                event::stream_delay::lock_event(&mut transaction, event.series, &event.event).await?;
+                                            }
                                             sqlx::query!("UPDATE races SET start = NULL, schedule_updated_at = NOW() WHERE id = $1", race.id as _).execute(&mut *transaction).await?;
+                                            if let Some(choice) = delay_choice {
+                                                event::stream_delay::synchronize(&mut transaction, &event, choice).await?;
+                                            }
                                             // Delete Discord scheduled event
                                             let mut race_mut = race.clone();
                                             if let Err(e) = crate::discord_scheduled_events::delete_discord_scheduled_event(ctx, &mut transaction, &mut race_mut, &event).await {
@@ -5983,6 +5990,7 @@ pub(crate) async fn create_scheduling_thread<'a>(
     game_count: i16,
 ) -> Result<Transaction<'a, Postgres>, Error> {
     let event = races[0].event(&mut transaction).await?;
+    let managed_delay = event::stream_delay::StreamDelayChoice::scheduled_for_event(&event);
     if !races[0].is_custom() {
         racetime_bot::baselines::validate_match(&event, game_count).map_err(sqlx::Error::Protocol)?;
     }
@@ -5998,7 +6006,7 @@ pub(crate) async fn create_scheduling_thread<'a>(
     for race in races.iter() {
         if race.is_custom() {
             let summary = if let Some(generator) = &event.seed_gen_type {
-                generator.scheduling_thread_str(&pool, race, event.round_modes.as_ref(), event.automated_asyncs && race.supports_async(), event.draft_kind_str.is_some()).await
+                generator.scheduling_thread_str(&pool, race, event.round_modes.as_ref(), event.automated_asyncs && race.supports_async(), event.draft_kind_str.is_some(), managed_delay).await
             } else {
                 None
             };
@@ -6009,7 +6017,7 @@ pub(crate) async fn create_scheduling_thread<'a>(
         } else if let Some(snapshot) = racetime_bot::choice_resolution::read(&mut *transaction, race.id).await?
             .filter(|snapshot| snapshot.visible_at(racetime_bot::choice_resolution::Timing::RaceCreation)) {
             let prefix = race.game.map(|game| format!("Game {game}\n")).unwrap_or_default();
-            choice_summaries.push(format!("{prefix}{}", snapshot.display(event.automated_asyncs || matches!(race.schedule, RaceSchedule::Async { .. }))));
+            choice_summaries.push(format!("{prefix}{}", snapshot.without_stream_delay(managed_delay).display(event.automated_asyncs || matches!(race.schedule, RaceSchedule::Async { .. }))));
         }
     }
     let race_ids = races.iter().map(|race| i64::from(race.id)).collect_vec();
@@ -6112,7 +6120,7 @@ pub(crate) async fn create_scheduling_thread<'a>(
         let is_async =
             event.automated_asyncs || matches!(race.schedule, RaceSchedule::Async { .. });
         if let Some(display_str) = sgt
-            .scheduling_thread_str(&db_pool, race, event.round_modes.as_ref(), is_async, event.draft_kind_str.is_some())
+            .scheduling_thread_str(&db_pool, race, event.round_modes.as_ref(), is_async, event.draft_kind_str.is_some(), managed_delay)
             .await
         {
             settings.push(display_str);
@@ -6218,7 +6226,10 @@ pub(crate) async fn create_scheduling_thread<'a>(
         Vec::new()
     };
     // Show settings choices that every scheduled participant selected.
-    let choice_requirements = event.choice_requirements();
+    let mut choice_requirements = event.choice_requirements();
+    if let Some(choice) = managed_delay {
+        choice_requirements.retain(|(key, _)| *key != choice.key());
+    }
     if event.seed_gen_type.as_ref().and_then(racetime_bot::choice_resolution::config).is_none() && !choice_requirements.is_empty() {
         let team_ids = race.teams().map(|t| t.id).collect_vec();
         if team_ids.len() > 1 {
@@ -6245,6 +6256,17 @@ pub(crate) async fn create_scheduling_thread<'a>(
                 content.push("Both players agreed on: ");
                 content.push_safe(agreed.join(", "));
                 content.push('.');
+            }
+        }
+    }
+    if let Some(choice) = managed_delay {
+        if let Some(teams) = race.teams_opt() {
+            if teams.count() > 0 && !matches!(race.schedule, RaceSchedule::Async { .. }) {
+                let uses_delay = choice.race_uses_delay(&mut transaction, race, None).await?;
+                let delay = event::stream_delay::delay_label(race.stream_delay(&event), uses_delay);
+                content.push_line("");
+                content.push_line("");
+                content.push(format!("Stream delay when this thread opened: {delay}."));
             }
         }
     }

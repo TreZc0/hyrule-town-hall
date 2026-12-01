@@ -4890,6 +4890,7 @@ async fn save_flow_json(
     series: Series,
     event: &str,
 ) -> Result<(), sqlx::Error> {
+    super::stream_delay::lock_event(transaction, series, event).await?;
     let flow_json: Option<serde_json::Value> = Some(flow);
     sqlx::query!(
         r#"
@@ -4903,6 +4904,7 @@ async fn save_flow_json(
     )
     .execute(&mut **transaction)
     .await?;
+    super::stream_delay::refresh_configuration(transaction, series, event).await?;
     Ok(())
 }
 
@@ -5507,6 +5509,8 @@ pub(crate) struct EnterFlowEditForm {
     #[field(default = false)]
     locked: bool,
     #[field(default = String::new())]
+    lock_timing: String,
+    #[field(default = String::new())]
     document: String,
     #[field(default = String::new())]
     note: String,
@@ -5654,6 +5658,13 @@ fn build_requirement_json(
                 errors.push(("label".into(), "Label is required.".into()));
             }
             let mut obj = json!({"type": type_str, "key": key, "label": label, "locked": v.locked});
+            match v.lock_timing.as_str() {
+                "" | "schedulingThread" => {}
+                "scheduledLiveRace" if StreamDelayChoice::is_key(key) => {
+                    obj["lockTiming"] = json!("scheduledLiveRace");
+                }
+                _ => errors.push(("lock_timing".into(), "Choose a lock timing supported by this choice.".into())),
+            }
             let prompt = v.prompt.trim();
             if !prompt.is_empty() {
                 obj["prompt"] = json!(prompt);
@@ -5997,6 +6008,7 @@ async fn enter_flow_edit_form(
                 .unwrap_or_default();
             let cur_locked = req.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
             let locked_checked = ctx.field_value("locked").map_or(cur_locked, |v| v == "on");
+            let lock_timing = ctx.field_value("lock_timing").or_else(|| req.get("lockTiming").and_then(|v| v.as_str())).unwrap_or("schedulingThread");
             let help = if type_str == "radioChoice" {
                 "Stored in the team's custom_choices map as never, random, or always. Use lowercase with underscores, e.g. hard_mode"
             } else {
@@ -6019,8 +6031,18 @@ async fn enter_flow_edit_form(
                 });
                 : form_field("locked", &mut errors, html! {
                     input(type = "checkbox", id = "locked", name = "locked", checked? = locked_checked.then_some(""));
-                    label(for = "locked") : "Locked (prevent changes after races begin)";
+                    label(for = "locked") : "Keep this choice locked for runners";
                 });
+                @if StreamDelayChoice::is_key(ctx.field_value("key").unwrap_or(cur_key)) {
+                    : form_field("lock_timing", &mut errors, html! {
+                        label(for = "lock_timing") : "Lock timing:";
+                        select(id = "lock_timing", name = "lock_timing") {
+                            option(value = "schedulingThread", selected? = lock_timing == "schedulingThread") : "When a scheduling thread opens";
+                            option(value = "scheduledLiveRace", selected? = lock_timing == "scheduledLiveRace") : "When a live race is scheduled";
+                        }
+                        label(class = "help") : "Applies when Locked is unchecked. The choice reopens after your last scheduled live race in the event is complete.";
+                    });
+                }
             }
         }
         "rules" => {
@@ -6336,6 +6358,12 @@ pub(crate) async fn enter_flow_edit_post(
                 }
             }
             match serde_json::from_value::<enter::Flow>(flow.clone()) {
+                Ok(parsed) if StreamDelayChoice::scheduled_for_flow(&parsed)
+                    .is_some_and(|choice| choice.conflicts_with_seed(data.seed_gen_type.as_ref())) => {
+                    form.context.push_error(form::Error::validation(
+                        "Use a separate key for any seed settings controlled by this stream-delay choice.",
+                    ).with_name("lock_timing"));
+                }
                 Ok(_) => {
                     save_flow_json(&mut transaction, flow, series, event).await?;
                     transaction.commit().await?;

@@ -1242,6 +1242,15 @@ pub(crate) async fn post(
                 value.choice_resolution.as_deref(),
             );
 
+            if let Some(choice) = event_data.enter_flow.as_ref().and_then(super::stream_delay::StreamDelayChoice::scheduled_for_flow) {
+                let generator = racetime_bot::seed_gen_type::SeedGenType::from_db(seed_gen_type.as_deref(), seed_config_json.as_ref());
+                if choice.conflicts_with_seed(generator.as_ref()) {
+                    form.context.push_error(form::Error::validation(
+                        "Use a separate key for any seed settings controlled by this stream-delay choice.",
+                    ).with_name("seed_config"));
+                }
+            }
+
             let start_delay_open: Option<i32> = if let Some(ref sdo_str) = value.start_delay_open {
                 if sdo_str.trim().is_empty() {
                     None
@@ -1975,6 +1984,13 @@ pub(crate) async fn update_enter_flow(
             // Parse enter_flow JSON and validate against Flow struct
             let enter_flow_json = if !value.enter_flow_json.trim().is_empty() {
                 match serde_json::from_str::<enter::Flow>(&value.enter_flow_json) {
+                    Ok(parsed) if super::stream_delay::StreamDelayChoice::scheduled_for_flow(&parsed)
+                        .is_some_and(|choice| choice.conflicts_with_seed(event_data.seed_gen_type.as_ref())) => {
+                        form.context.push_error(form::Error::validation(
+                            "Use a separate key for any seed settings controlled by this stream-delay choice.",
+                        ).with_name("enter_flow_json"));
+                        None
+                    }
                     Ok(_) => Some(
                         serde_json::from_str::<serde_json::Value>(&value.enter_flow_json)
                             .expect("already validated as JSON"),
@@ -2005,6 +2021,7 @@ pub(crate) async fn update_enter_flow(
                     .await?,
                 )
             } else {
+                super::stream_delay::lock_event(&mut transaction, series, event).await?;
                 // Update database
                 sqlx::query!(
                     r#"
@@ -2019,6 +2036,7 @@ pub(crate) async fn update_enter_flow(
                 .execute(&mut *transaction)
                 .await?;
 
+                super::stream_delay::refresh_configuration(&mut transaction, series, event).await?;
                 transaction.commit().await?;
                 RedirectOrContent::Redirect(Redirect::to(uri!(get(series, event))))
             }

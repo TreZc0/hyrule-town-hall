@@ -39,12 +39,7 @@ impl Permissions {
     ) -> Result<Self, event::Error> {
         let organizer =
             user.is_global_admin() || data.organizers(transaction).await?.contains(user);
-        let mut coordinator = data.restreamers(transaction).await?.contains(user);
-        if !organizer && !coordinator {
-            if let Some(game) = data.game(transaction).await? {
-                coordinator = game.is_restreamer_any_language(transaction, user).await?;
-            }
-        }
+        let coordinator = !organizer && data.is_restream_coordinator(transaction, user).await?;
         let manager = is_manager(transaction, data, user).await?;
         Ok(Self::from_roles(
             organizer,

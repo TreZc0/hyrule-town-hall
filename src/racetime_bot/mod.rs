@@ -1557,7 +1557,10 @@ impl GlobalState {
                     }
                     if let Some(snapshot) = choice_resolution::for_seed(&self.db_pool, race, choices).await? {
                         config = config.with_choices(choices, &snapshot.resolved).map_err(crate::mmr_web::Error::Invalid)?;
-                        presentation = Some(snapshot.seed_presentation(choices));
+                        let mut transaction = self.db_pool.begin().await?;
+                        let event = race.event(&mut transaction).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+                        let delay_choice = event::stream_delay::StreamDelayChoice::scheduled_for_event(&event);
+                        presentation = Some(snapshot.without_stream_delay(delay_choice).seed_presentation(choices));
                     } else if has_choices {
                         return Err(crate::mmr_web::Error::Invalid("All participants must be registered before resolving race choices.".into()).into());
                     }
@@ -1661,9 +1664,11 @@ impl GlobalState {
                     .map(|(key, label)| (key.to_owned(), label))
                     .collect();
                 let resolved = snapshot.as_ref().map(|snapshot| snapshot.resolved.clone()).unwrap_or_else(|| resolve_all_choices(&choices, &config));
+                let delay_choice = event::stream_delay::StreamDelayChoice::scheduled_for_event(event);
+                let display_snapshot = snapshot.map(|snapshot| snapshot.without_stream_delay(delay_choice));
                 let resolved_randoms_str =
-                    snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&config, &labels));
-                let presentation = snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&config));
+                    display_snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&config, &labels));
+                let presentation = display_snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&config));
                 baselines::with_presentation(self.roll_mutual_choices_dr_seed(config.clone(), resolved, resolved_randoms_str, *build), presentation)
             }
             SeedGenType::AlttprDoorRando {
@@ -1703,9 +1708,11 @@ impl GlobalState {
                     .map(|(key, label)| (key.to_owned(), label))
                     .collect();
                 let resolved = snapshot.as_ref().map(|snapshot| snapshot.resolved.clone()).unwrap_or_else(|| resolve_all_choices(&choices, &config));
+                let delay_choice = event::stream_delay::StreamDelayChoice::scheduled_for_event(event);
+                let display_snapshot = snapshot.map(|snapshot| snapshot.without_stream_delay(delay_choice));
                 let resolved_randoms_str =
-                    snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&config, &labels));
-                let presentation = snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&config));
+                    display_snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&config, &labels));
+                let presentation = display_snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&config));
                 baselines::with_presentation(self.roll_owr_seed(resolved, config.clone(), resolved_randoms_str, *build), presentation)
             }
             SeedGenType::TWWR { permalink } => {
@@ -2774,9 +2781,9 @@ impl SeedRollUpdate {
                     }
                 }
 
-                let saved_summary = if let Some(OfficialRaceData { cal_event, .. }) = official_data.filter(|data| !data.is_pooled_live()) {
+                let saved_summary = if let Some(OfficialRaceData { cal_event, event, .. }) = official_data.filter(|data| !data.is_pooled_live()) {
                     choice_resolution::read(db_pool, cal_event.race.id).await.to_racetime()?
-                        .map(|snapshot| snapshot.display(!matches!(cal_event.kind, cal::EventKind::Normal)))
+                        .map(|snapshot| snapshot.without_stream_delay(event::stream_delay::StreamDelayChoice::scheduled_for_event(event)).display(!matches!(cal_event.kind, cal::EventKind::Normal)))
                 } else {
                     None
                 };
@@ -3751,7 +3758,7 @@ fn choice_entry_priority(entry: Option<&serde_json::Value>) -> i64 {
         .unwrap_or_default()
 }
 
-fn choice_entry_affects_seed(entry: Option<&serde_json::Value>) -> bool {
+pub(crate) fn choice_entry_affects_seed(entry: Option<&serde_json::Value>) -> bool {
     let Some(entry) = entry else { return true };
     let Some(obj) = entry.as_object() else {
         return false;
@@ -5381,6 +5388,7 @@ impl Handler {
                                     &data.cal_event.race,
                                     &config,
                                     !matches!(data.cal_event.kind, cal::EventKind::Normal),
+                                    event::stream_delay::StreamDelayChoice::scheduled_for_event(&data.event),
                                 ).await.to_racetime()? {
                                     for chunk in baselines::message_chunks(&format!("Race rules: {rules}")) {
                                         ctx.say(chunk).await?;
@@ -5642,9 +5650,13 @@ impl Handler {
             }
         };
         let choices = owr_choices_for_race(&ctx.global_state.db_pool, &cal_event.race).await;
-        let seed_options_str = snapshot.as_ref().map_or_else(
-            || owr_choices_description(&choices, &config),
-            |snapshot| snapshot.seed_options_description(&config, choice_resolution::Timing::RoomOpening),
+        let delay_choice = self.official_data.as_ref()
+            .and_then(|data| event::stream_delay::StreamDelayChoice::scheduled_for_event(&data.event));
+        let display_config = config.clone().without_stream_delay(delay_choice);
+        let display_snapshot = snapshot.clone().map(|snapshot| snapshot.without_stream_delay(delay_choice));
+        let seed_options_str = display_snapshot.as_ref().map_or_else(
+            || owr_choices_description(&choices, &display_config),
+            |snapshot| snapshot.seed_options_description(&display_config, choice_resolution::Timing::RoomOpening),
         );
         let seed_options_str = config.selected_baseline.as_ref().map_or(seed_options_str.clone(), |(_, label)| format!("{label}; {seed_options_str}"));
         let labels: Vec<(String, String)> = self
@@ -5660,8 +5672,8 @@ impl Handler {
             .unwrap_or_default();
         let resolved = snapshot.as_ref().map(|snapshot| snapshot.resolved.clone()).unwrap_or_else(|| resolve_all_choices(&choices, &config));
         let resolved_randoms_str =
-            snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&config, &labels));
-        let presentation = snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&config));
+            display_snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&display_config, &labels));
+        let presentation = display_snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&display_config));
         let receiver = ctx.global_state.clone().roll_mutual_choices_dr_seed(
             config,
             resolved,
@@ -5718,9 +5730,13 @@ impl Handler {
             }
         };
         let choices = owr_choices_for_race(&ctx.global_state.db_pool, &cal_event.race).await;
-        let description = snapshot.as_ref().map_or_else(
-            || owr_choices_description(&choices, &config),
-            |snapshot| snapshot.seed_options_description(&config, choice_resolution::Timing::RoomOpening),
+        let delay_choice = self.official_data.as_ref()
+            .and_then(|data| event::stream_delay::StreamDelayChoice::scheduled_for_event(&data.event));
+        let display_config = config.clone().without_stream_delay(delay_choice);
+        let display_snapshot = snapshot.clone().map(|snapshot| snapshot.without_stream_delay(delay_choice));
+        let description = display_snapshot.as_ref().map_or_else(
+            || owr_choices_description(&choices, &display_config),
+            |snapshot| snapshot.seed_options_description(&display_config, choice_resolution::Timing::RoomOpening),
         );
         let description = config.selected_baseline.as_ref().map_or(description.clone(), |(_, label)| format!("{label}; {description}"));
         let labels: Vec<(String, String)> = self
@@ -5736,8 +5752,8 @@ impl Handler {
             .unwrap_or_default();
         let resolved = snapshot.as_ref().map(|snapshot| snapshot.resolved.clone()).unwrap_or_else(|| resolve_all_choices(&choices, &config));
         let resolved_randoms_str =
-            snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&config, &labels));
-        let presentation = snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&config));
+            display_snapshot.as_ref().and_then(|snapshot| snapshot.reveal(&display_config, &labels));
+        let presentation = display_snapshot.as_ref().map(|snapshot| snapshot.seed_presentation(&display_config));
         self.roll_seed_inner(
             ctx,
             Some(delay_until),
@@ -6365,6 +6381,7 @@ impl RaceHandler<GlobalState> for Handler {
                     if let Some(snapshot) = choice_resolution::ensure(&mut transaction, &cal_event.race, config, choice_resolution::Timing::RoomOpening).await.to_racetime()?
                         .filter(|snapshot| snapshot.visible_at(choice_resolution::Timing::RoomOpening)) {
                         let display_config = config.for_display(&cal_event.race, event.draft_kind_str.is_some());
+                        let snapshot = snapshot.without_stream_delay(event::stream_delay::StreamDelayChoice::scheduled_for_event(&event));
                         pending_sends.extend(baselines::racetime_messages(&snapshot.display_for_config(!matches!(cal_event.kind, cal::EventKind::Normal), &display_config)).into_iter().map(PendingSend::Say));
                     }
                 }
@@ -8545,6 +8562,7 @@ pub(crate) async fn create_room(
                     };
                     let info_user = if let Some(snapshot) = choice_resolution::read(&mut **transaction, cal_event.race.id).await.to_racetime()?
                         .filter(|snapshot| !is_pooled_live_qualifier(cal_event, event) && snapshot.visible_at(choice_resolution::Timing::RoomOpening)) {
+                        let snapshot = snapshot.without_stream_delay(event::stream_delay::StreamDelayChoice::scheduled_for_event(event));
                         let is_async = !matches!(cal_event.kind, cal::EventKind::Normal);
                         let summary = event.seed_gen_type.as_ref().and_then(choice_resolution::config)
                             .map(|config| snapshot.display_for_config(is_async, &config.for_display(&cal_event.race, event.draft_kind_str.is_some())))

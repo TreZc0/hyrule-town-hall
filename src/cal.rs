@@ -2285,6 +2285,11 @@ impl Race {
         &self,
         transaction: &mut Transaction<'_, Postgres>,
     ) -> sqlx::Result<()> {
+        let event = self.event(transaction).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        let delay_choice = stream_delay::StreamDelayChoice::scheduled_for_event(&event);
+        if delay_choice.is_some() {
+            stream_delay::lock_event(transaction, self.series, &self.event).await?;
+        }
         let (
             challonge_match,
             league_id,
@@ -2465,9 +2470,11 @@ impl Race {
                 .execute(&mut **transaction)
                 .await?;
         }
+        if let Some(choice) = delay_choice {
+            stream_delay::synchronize(transaction, &event, choice).await?;
+        }
         // Resolve creation-time choices for every insertion path, including imported and
         // additional games. Existing snapshots are validated and never overwritten.
-        let event = self.event(transaction).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         if let Some(config) = event.seed_gen_type.as_ref().and_then(racetime_bot::choice_resolution::config) {
             racetime_bot::choice_resolution::ensure(transaction, self, config, racetime_bot::choice_resolution::Timing::RaceCreation).await?;
         }
@@ -4535,6 +4542,7 @@ pub(crate) async fn race_table(
                 .then_with(|| race_a.id.cmp(&race_b.id))
         });
     }
+    let frozen_delays = stream_delay::frozen_decisions(transaction, &displayed_race_ids).await?;
     let mut table_delays = HashMap::new();
     let mut delay_choices = Vec::new();
     for &race in &displayed_races {
@@ -4552,7 +4560,11 @@ pub(crate) async fn race_table(
         if delay.is_zero() {
             continue;
         }
-        if let Some(choice) = stream_delay::StreamDelayChoice::for_event(event) {
+        if let Some(&uses_delay) = frozen_delays.get(&race.id) {
+            if uses_delay {
+                table_delays.insert(race.id, delay);
+            }
+        } else if let Some(choice) = stream_delay::StreamDelayChoice::for_event(event) {
             let teams = combined_delay_teams
                 .remove(&race.id)
                 .unwrap_or_else(|| stream_delay::matchup_team_ids(race, None));
@@ -4988,7 +5000,9 @@ pub(crate) async fn race_table(
                                     @let game_id = event.game(&mut *transaction).await?.map(|g| g.id).unwrap_or(1);
                                     // Only show "Add Hash" for games that support hashes (not TWWR)
                                     @let supports_hash = !matches!(event.rando_version, Some(racetime_bot::VersionedBranch::Tww { .. }));
-                                    @let add_hash_url = options.can_edit.then(|| uri!(cal::add_file_hash(race.series, &*race.event, race.id))).filter(|_| supports_hash);
+                                    @let can_edit_hash = user.is_some_and(|user| user.is_archivist)
+                                        || event_permissions.get(&(race.series, race.event.clone())).is_some_and(|access| access.is_organizer);
+                                    @let add_hash_url = (supports_hash && options.can_edit && can_edit_hash).then(|| uri!(cal::add_file_hash(race.series, &*race.event, race.id)));
                                     @let draft_mode = race.selected_mode(event);
                                     : seed::table_cell(now, &race.seed, seed::TableLinks::WithSpoilerLog, add_hash_url, &mut *transaction, game_id, draft_mode.as_deref()).await?;
                                 } else {
@@ -5009,7 +5023,7 @@ pub(crate) async fn race_table(
 
                                 // Add Settings link for races with per-race player-chosen settings
                                 @if let Some(sgt) = settings_generator {
-                                    @if let Some(summary) = sgt.settings_display_str(&mut **transaction, race, &event.choice_requirements()).await {
+                                    @if let Some(summary) = sgt.settings_display_str(&mut **transaction, race, &event.choice_requirements(), stream_delay::StreamDelayChoice::scheduled_for_event(event)).await {
                                         span(class = "settings-link", data_tooltip = summary) {
                                             : " -Hover for Settings- ";
                                         }
@@ -5020,7 +5034,7 @@ pub(crate) async fn race_table(
                         @if !has_seeds && has_settings {
                             td {
                                 @if let Some(sgt) = settings_generator {
-                                    @if let Some(summary) = sgt.settings_display_str(&mut **transaction, race, &event.choice_requirements()).await {
+                                    @if let Some(summary) = sgt.settings_display_str(&mut **transaction, race, &event.choice_requirements(), stream_delay::StreamDelayChoice::scheduled_for_event(event)).await {
                                         span(class = "settings-link", data_tooltip = summary) {
                                             : "-Hover for Settings-";
                                         }
@@ -7797,17 +7811,16 @@ pub(crate) async fn edit_race_post(
             "This race is not part of this event.",
         ));
     }
-    if !me.is_global_admin()
+    let is_admin = me.is_global_admin();
+    let is_organizer = event.organizers(&mut transaction).await?.contains(&me);
+    if !is_admin
         && !me.is_archivist
-        && !event.organizers(&mut transaction).await?.contains(&me)
-        && !event.restreamers(&mut transaction).await?.contains(&me)
+        && !is_organizer
+        && !event.is_restream_coordinator(&mut transaction, &me).await?
     {
         form.context.push_error(form::Error::validation("You must be an organizer, restream coordinator, or archivist to edit this race. If you would like to be a restream coordinator for this event, please contact the organizers. If you would like to become an archivist, please contact TreZ on Discord."));
     }
     Ok(if let Some(ref value) = form.value {
-        // Check if user is an organizer for start date editing
-        let is_organizer = event.organizers(&mut transaction).await?.contains(&me);
-        let is_admin = User::GLOBAL_ADMIN_USER_IDS.contains(&u64::from(me.id));
         let can_edit_race_room = is_organizer || is_admin;
         if value.qualification_settings {
             if !is_organizer && !is_admin {

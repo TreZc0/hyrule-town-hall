@@ -24,6 +24,14 @@ enum SignupWindow {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ChoiceLockTiming {
+    #[default]
+    SchedulingThread,
+    ScheduledLiveRace,
+}
+
 #[serde_as]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,6 +162,12 @@ impl Flow {
             }
         }
         for entry in &self.requirements {
+            if let Requirement::BooleanChoice { key, lock_timing: ChoiceLockTiming::ScheduledLiveRace, .. }
+            | Requirement::RadioChoice { key, lock_timing: ChoiceLockTiming::ScheduledLiveRace, .. } = &entry.requirement {
+                if !super::stream_delay::StreamDelayChoice::is_key(key) {
+                    return Err("only stream-delay choices can lock when a live race is scheduled".to_owned());
+                }
+            }
             if let Some(section) = entry.section.as_deref() {
                 if !section_ids.contains(section) {
                     return Err(format!("requirement references missing section {section}"));
@@ -386,6 +400,8 @@ pub(crate) enum Requirement {
         /// If true, players cannot change this choice after the event has started.
         #[serde(default)]
         locked: bool,
+        #[serde(default)]
+        lock_timing: ChoiceLockTiming,
     },
     /// Must answer a custom never/random/always question, stored in `custom_choices`
     #[serde(rename_all = "camelCase")]
@@ -399,6 +415,8 @@ pub(crate) enum Requirement {
         /// If true, players cannot change this choice after the event has started.
         #[serde(default)]
         locked: bool,
+        #[serde(default)]
+        lock_timing: ChoiceLockTiming,
     },
     /// Must agree to the event rules
     Rules { document: Option<Url> },
@@ -2219,7 +2237,30 @@ pub(crate) async fn post(
                             .or_insert(format!("yes"));
                     }
 
+                    let mut delay_notices = Vec::new();
                     let id = if let Some(existing_id) = existing_resigned_team {
+                        let delay_choice = super::stream_delay::StreamDelayChoice::scheduled_for_event(&data);
+                        if let Some(choice) = delay_choice {
+                            super::stream_delay::lock_event(&mut transaction, series, event).await?;
+                            let race_state = super::team_choice_races(&mut transaction, series, event, existing_id).await?;
+                            let locked = data.enter_flow.as_ref().is_some_and(|flow| flow.iter_requirements().any(|req| match req {
+                                Requirement::BooleanChoice { key, locked, .. } | Requirement::RadioChoice { key, locked, .. } => {
+                                    key == choice.key() && super::signup_choice_locked(key, *locked, delay_choice, race_state)
+                                }
+                                _ => false,
+                            }));
+                            if locked {
+                                let answers = super::stream_delay::load_answers(&mut transaction, &[i64::from(existing_id)]).await?;
+                                if let Some(existing) = answers.get(&existing_id).and_then(|answers| answers.get(choice.key())).and_then(|answer| answer.as_str()) {
+                                    custom_choices.insert(choice.key().to_owned(), existing.to_owned());
+                                } else {
+                                    custom_choices.remove(choice.key());
+                                }
+                            }
+                            delay_notices = super::stream_delay::preference_notices(
+                                &mut transaction, &data, choice, existing_id, custom_choices.get(choice.key()).map(String::as_str),
+                            ).await?;
+                        }
                         // Reactivate the existing resigned team
                         sqlx::query!(
                             "UPDATE teams SET resigned = FALSE, restream_consent = $2, text_field = $3, text_field2 = $4, yes_no = $5, mw_impl = $6, custom_choices = $7 WHERE id = $1",
@@ -2429,6 +2470,7 @@ pub(crate) async fn post(
                         }
                     }
                     transaction.commit().await?;
+                    super::stream_delay::publish_notices(discord_ctx, delay_notices).await;
                     return Ok(RedirectOrContent::Redirect(Redirect::to(uri!(
                         super::status(series, event)
                     ))));
