@@ -17,6 +17,18 @@ struct StartggReportError {
     source: startgg::Error,
 }
 
+pub(crate) fn rejected_completed_set(error: &Error) -> bool {
+    let Error::Custom(error) = error else {
+        return false;
+    };
+    let Some(report) = error.downcast_ref::<StartggReportError>() else {
+        return false;
+    };
+    matches!(&report.source, startgg::Error::GraphQL(errors) if errors.iter().any(|error| {
+        error.message == "Cannot report completed set via API."
+    }))
+}
+
 /// Runs a start.gg operation used by result reporting, retrying transient failures.
 ///
 /// The mutations called through this helper set/reset a set to the same requested state on every
@@ -1311,6 +1323,37 @@ async fn record_live_end(
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn identifies_completed_set_rejection_from_single_game_report() {
+        startgg::MOCK_QUERIES
+            .scope(
+                std::cell::RefCell::new(startgg::MockQueries {
+                    responses: std::collections::VecDeque::from([(
+                        "ReportOneGameResultMutation".into(),
+                        json!({"errors": [{"message": "Cannot report completed set via API."}]}),
+                    )]),
+                    requests: Vec::new(),
+                }),
+                async {
+                    let error = startgg_report_request::<startgg::ReportOneGameResultMutation>(
+                        &reqwest::Client::new(),
+                        "unused-test-token",
+                        &startgg::ID("110588368".into()),
+                        "single-game result report",
+                        startgg::report_one_game_result_mutation::Variables {
+                            set_id: startgg::ID("110588368".into()),
+                            winner_entrant_id: startgg::ID("1".into()),
+                        },
+                    )
+                    .await
+                    .err()
+                    .expect("start.gg should reject the report");
+                    assert!(rejected_completed_set(&error));
+                },
+            )
+            .await;
+    }
 
     fn set_response(bracket: &str, best_of: i64, winners: &[&str]) -> serde_json::Value {
         json!({"data": {"set": {"id": "1", "setGamesType": 1, "round": 1, "phaseGroup": {"bracketType": bracket, "rounds": [{"number": 1, "bestOf": best_of}]}, "games": winners.iter().enumerate().map(|(i, winner)| json!({"id": i.to_string(), "orderNum": i + 1, "winnerId": winner.parse::<i64>().unwrap()})).collect::<Vec<_>>()}}})

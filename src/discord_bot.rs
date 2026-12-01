@@ -4593,101 +4593,16 @@ pub(crate) fn configure_builder(
                                 .components(vec![])
                         )).await?;
                     } else if let Some(params) = custom_id.strip_prefix("async_override_result_") {
-                        // Confirm override of an existing async result: params = {race_id}_{async_part}_{total_seconds}_{nonce}
-                        if let Some((result_params, nonce_str)) = params.rsplit_once('_') {
-                            if let Some((race_part_str, seconds_str)) = result_params.rsplit_once('_') {
-                                if let Some((race_id_str, async_part_str)) = race_part_str.rsplit_once('_') {
-                                    if let (Ok(race_id), Ok(async_part), Ok(total_seconds), Ok(nonce)) = (
-                                        race_id_str.parse::<i64>(),
-                                        async_part_str.parse::<i32>(),
-                                        seconds_str.parse::<i64>(),
-                                        nonce_str.parse::<u64>(),
-                                    ) {
-                                    interaction.create_response(ctx, CreateInteractionResponse::Defer(
-                                        CreateInteractionResponseMessage::new()
-                                    )).await?;
-
-                                    let pool = ctx.data.read().await.get::<DbPool>().expect("database connection pool missing from Discord context").clone();
-                                    let mut transaction = pool.begin().await?;
-
-                                    let Some(user) = verify_organizer_for_button(ctx, &interaction, &mut transaction).await? else {
-                                        return Ok(());
-                                    };
-                                    let pg_interval = PgInterval { months: 0, days: 0, microseconds: total_seconds * 1_000_000 };
-                                    let link = pending_async_vods(ctx).await.lock().await.remove(&nonce).flatten();
-
-                                    sqlx::query!(
-                                        "UPDATE async_times SET finish_time = $1, recorded_at = NOW(), recorded_by = $2, link = $3 WHERE race_id = $4 AND async_part = $5",
-                                        pg_interval,
-                                        user.id as _,
-                                        link,
-                                        race_id,
-                                        async_part,
-                                    ).execute(&mut *transaction).await?;
-
-                                    let race = Race::from_id(&mut transaction, &reqwest::Client::new(), Id::from(race_id as u64)).await
-                                        .map_err(|_e| Error::Sql(sqlx::Error::RowNotFound))?;
-                                    let display_order = get_display_order(&race, async_part);
-                                    let ordinal = match display_order { 1 => "1st", 2 => "2nd", 3 => "3rd", n => &format!("{}th", n) };
-                                    let h = total_seconds / 3600;
-                                    let m = (total_seconds % 3600) / 60;
-                                    let s = total_seconds % 60;
-
-                                    let ignored_race_ids = finalize_async_if_complete(ctx, &mut transaction, race_id, &race).await?;
-                                    transaction.commit().await?;
-                                    refresh_ignored_async_games(ctx, ignored_race_ids).await;
-
-                                    interaction.edit_response(ctx, EditInteractionResponse::new()
-                                        .content(format!("Override confirmed. Time recorded for {} half: {:02}:{:02}:{:02}", ordinal, h, m, s))
-                                        .components(vec![])
-                                    ).await?;
-                                    async_race::clear_message_with_button(ctx, interaction.channel_id, custom_id).await;
-                                    }
-                                }
-                            }
+                        if let [race, part, seconds, nonce] = params.split('_').collect::<Vec<_>>().as_slice()
+                            && let (Ok(race), Ok(part), Ok(seconds), Ok(nonce)) = (race.parse(), part.parse(), seconds.parse(), nonce.parse())
+                        {
+                            confirm_bracket_async_override(ctx, &interaction, race, part, Some(seconds), nonce).await?;
                         }
                     } else if let Some(params) = custom_id.strip_prefix("async_override_forfeit_") {
-                        // Confirm override of existing async result with a forfeit: params = {race_id}_{async_part}_{nonce}
-                        if let Some((race_part_str, nonce_str)) = params.rsplit_once('_') {
-                            if let Some((race_id_str, async_part_str)) = race_part_str.rsplit_once('_') {
-                                if let (Ok(race_id), Ok(async_part), Ok(nonce)) = (race_id_str.parse::<i64>(), async_part_str.parse::<i32>(), nonce_str.parse::<u64>()) {
-                                    interaction.create_response(ctx, CreateInteractionResponse::Defer(
-                                        CreateInteractionResponseMessage::new()
-                                    )).await?;
-
-                                let pool = ctx.data.read().await.get::<DbPool>().expect("database connection pool missing from Discord context").clone();
-                                let mut transaction = pool.begin().await?;
-
-                                let Some(user) = verify_organizer_for_button(ctx, &interaction, &mut transaction).await? else {
-                                    return Ok(());
-                                };
-
-                                let link = pending_async_vods(ctx).await.lock().await.remove(&nonce).flatten();
-
-                                sqlx::query!(
-                                    "UPDATE async_times SET finish_time = NULL, recorded_at = NOW(), recorded_by = $1, link = $2 WHERE race_id = $3 AND async_part = $4",
-                                    user.id as _,
-                                    link,
-                                    race_id,
-                                    async_part,
-                                ).execute(&mut *transaction).await?;
-
-                                let race = Race::from_id(&mut transaction, &reqwest::Client::new(), Id::from(race_id as u64)).await
-                                    .map_err(|_e| Error::Sql(sqlx::Error::RowNotFound))?;
-                                let display_order = get_display_order(&race, async_part);
-                                let ordinal = match display_order { 1 => "1st", 2 => "2nd", 3 => "3rd", n => &format!("{}th", n) };
-
-                                let ignored_race_ids = finalize_async_if_complete(ctx, &mut transaction, race_id, &race).await?;
-                                transaction.commit().await?;
-                                refresh_ignored_async_games(ctx, ignored_race_ids).await;
-
-                                interaction.edit_response(ctx, EditInteractionResponse::new()
-                                    .content(format!("Override confirmed. Forfeit recorded for {} half.", ordinal))
-                                    .components(vec![])
-                                ).await?;
-                                async_race::clear_message_with_button(ctx, interaction.channel_id, custom_id).await;
-                                }
-                            }
+                        if let [race, part, nonce] = params.split('_').collect::<Vec<_>>().as_slice()
+                            && let (Ok(race), Ok(part), Ok(nonce)) = (race.parse(), part.parse(), nonce.parse())
+                        {
+                            confirm_bracket_async_override(ctx, &interaction, race, part, None, nonce).await?;
                         }
                     } else if let Some(params) = custom_id.strip_prefix("async_override_qualifier_result_") {
                         // Confirm override of existing qualifier result: params = {team_id}_{kind_int}_{total_seconds}_{nonce}
@@ -6631,6 +6546,131 @@ pub(crate) async fn forfeit_async_command(
     handle_async_command(ctx, interaction, true).await
 }
 
+fn async_result_error_response(error: &Error) -> EditInteractionResponse {
+    let message = match error {
+        Error::StartggReport(error) if racetime_bot::report::rejected_completed_set(error) => {
+            "start.gg rejected the report because the set is already complete. HTH could not save the change. To add a missing recording to a confirmed race, use **Add missing VOD** on its HTH race details page."
+        }
+        Error::StartggReport(_) => {
+            "HTH could not report the result to start.gg. Check the set on start.gg before trying again."
+        }
+        _ => "HTH could not save the async result. Please contact an admin if the error persists.",
+    };
+    EditInteractionResponse::new()
+        .content(message)
+        .components(vec![])
+}
+
+async fn confirm_bracket_async_override(
+    ctx: &DiscordCtx,
+    interaction: &ComponentInteraction,
+    race_id: i64,
+    async_part: i32,
+    total_seconds: Option<i64>,
+    nonce: u64,
+) -> Result<(), Error> {
+    interaction
+        .create_response(
+            ctx,
+            CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new()),
+        )
+        .await?;
+
+    let result: Result<Option<String>, Error> = async {
+        let pool = ctx
+            .data
+            .read()
+            .await
+            .get::<DbPool>()
+            .expect("database connection pool missing from Discord context")
+            .clone();
+        let mut transaction = pool.begin().await?;
+        let Some(user) = verify_organizer_for_button(ctx, interaction, &mut transaction).await? else {
+            return Ok(None);
+        };
+        let Some(link) = pending_async_vods(ctx).await.lock().await.remove(&nonce) else {
+            return Ok(Some(
+                "This override has expired. Run the command again to make a new request.".into(),
+            ));
+        };
+        let finish_time = total_seconds.map(|seconds| PgInterval {
+            months: 0,
+            days: 0,
+            microseconds: seconds * 1_000_000,
+        });
+        let updated = sqlx::query!(
+            "UPDATE async_times SET finish_time = $1, recorded_at = NOW(), recorded_by = $2, link = $3 WHERE race_id = $4 AND async_part = $5",
+            finish_time,
+            user.id as _,
+            link,
+            race_id,
+            async_part,
+        )
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(Some(
+                "The async result no longer exists. Run the command again to review the current result.".into(),
+            ));
+        }
+        let race = Race::from_id(
+            &mut transaction,
+            &reqwest::Client::new(),
+            Id::from(race_id as u64),
+        )
+        .await
+        .map_err(|_| Error::Sql(sqlx::Error::RowNotFound))?;
+        let ignored_race_ids =
+            finalize_async_if_complete(ctx, &mut transaction, race_id, &race).await?;
+        transaction.commit().await?;
+        refresh_ignored_async_games(ctx, ignored_race_ids).await;
+
+        let display_order = get_display_order(&race, async_part);
+        let ordinal = match display_order {
+            1 => "1st",
+            2 => "2nd",
+            3 => "3rd",
+            n => &format!("{n}th"),
+        };
+        Ok(Some(match total_seconds {
+            Some(seconds) => format!(
+                "Override confirmed. Time recorded for {ordinal} half: {:02}:{:02}:{:02}",
+                seconds / 3600, (seconds % 3600) / 60, seconds % 60,
+            ),
+            None => format!("Override confirmed. Forfeit recorded for {ordinal} half."),
+        }))
+    }
+    .await;
+
+    match result {
+        Ok(Some(message)) => {
+            interaction
+                .edit_response(
+                    ctx,
+                    EditInteractionResponse::new().content(message).components(vec![]),
+                )
+                .await?;
+            async_race::clear_message_with_button(
+                ctx,
+                interaction.channel_id,
+                &interaction.data.custom_id,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            if let Err(response_error) = interaction
+                .edit_response(ctx, async_result_error_response(&error))
+                .await
+            {
+                log::error!("Failed to show async override error for race {race_id}: {response_error}");
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 // Use the same game aggregation and completion rules as live racetime results.
 async fn report_async_race_to_external_platforms(
     transaction: &mut Transaction<'_, Postgres>,
@@ -7170,7 +7210,21 @@ async fn handle_async_command(
     }
 
     let ignored_race_ids =
-        finalize_async_if_complete(ctx, &mut transaction, race_id, &race).await?;
+        match finalize_async_if_complete(ctx, &mut transaction, race_id, &race).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                drop(transaction);
+                if let Err(response_error) = interaction
+                    .edit_response(ctx, async_result_error_response(&error))
+                    .await
+                {
+                    log::error!(
+                        "Failed to show async result error for race {race_id}: {response_error}"
+                    );
+                }
+                return Err(error);
+            }
+        };
     transaction.commit().await?;
     refresh_ignored_async_games(ctx, ignored_race_ids).await;
     let display_order = get_display_order(&race, async_part as i32);
