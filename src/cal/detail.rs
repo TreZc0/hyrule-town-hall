@@ -282,7 +282,11 @@ pub(crate) async fn race_detail(
             volunteers.push((binding, names));
         }
     }
-    let settings = if let Some(generator) = data.seed_gen_type.as_ref() {
+    let settings = if let Some(generator) = data
+        .seed_gen_type
+        .as_ref()
+        .filter(|generator| generator.has_display_settings())
+    {
         generator
             .settings_display_str(&mut transaction, &race, &data.choice_requirements())
             .await
