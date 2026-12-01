@@ -54,6 +54,7 @@ pub(crate) mod qualifiers;
 pub(crate) mod roles;
 pub(crate) mod setup;
 pub(crate) mod speedgaming_export;
+pub(crate) mod stream_delay;
 pub(crate) mod teams;
 pub(crate) mod volunteer_managers;
 pub(crate) mod zsr_export;

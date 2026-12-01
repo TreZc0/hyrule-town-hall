@@ -1263,54 +1263,6 @@ fn build_signup_row_updates(
     updates
 }
 
-fn race_team_ids(race: &Race) -> Option<Vec<Id<Teams>>> {
-    race.teams_opt()
-        .map(|teams| teams.map(|team| team.id).collect())
-}
-
-fn custom_choice_disables_delay(value: Option<&serde_json::Value>) -> bool {
-    value
-        .and_then(|value| value.as_str())
-        .is_some_and(|value| matches!(value, "yes" | "always"))
-}
-
-async fn disables_export_delay(
-    transaction: &mut Transaction<'_, Postgres>,
-    race: &Race,
-    companion: Option<&Race>,
-    event_data: &event::Data<'_>,
-) -> Result<bool, Error> {
-    if !event_data.has_custom_choice("no_delay") {
-        return Ok(false);
-    }
-
-    let Some(mut team_ids) = race_team_ids(race) else {
-        return Ok(false);
-    };
-    if let Some(companion) = companion {
-        let Some(companion_team_ids) = race_team_ids(companion) else {
-            return Ok(false);
-        };
-        team_ids.extend(companion_team_ids);
-    }
-    if team_ids.is_empty() {
-        return Ok(false);
-    }
-
-    let team_count = team_ids.len();
-    let rows = sqlx::query!(
-        "SELECT custom_choices FROM teams WHERE id = ANY($1)",
-        team_ids as _,
-    )
-    .fetch_all(&mut **transaction)
-    .await?;
-
-    Ok(rows.len() == team_count
-        && rows
-            .iter()
-            .all(|row| custom_choice_disables_delay(row.custom_choices.get("no_delay"))))
-}
-
 async fn effective_delay_minutes(
     transaction: &mut Transaction<'_, Postgres>,
     race: &Race,
@@ -1319,7 +1271,8 @@ async fn effective_delay_minutes(
     event_data: &event::Data<'_>,
 ) -> Result<i32, Error> {
     if export.delay_minutes > 0
-        && disables_export_delay(transaction, race, companion, event_data).await?
+        && let Some(choice) = event::stream_delay::StreamDelayChoice::for_event(event_data)
+        && !choice.race_uses_delay(transaction, race, companion).await?
     {
         Ok(0)
     } else {
@@ -1336,14 +1289,28 @@ fn delay_note(delay_minutes: i32) -> Option<String> {
 }
 
 fn delay_notes_update(existing_notes: &str, delay_minutes: i32) -> Option<String> {
-    let note = delay_note(delay_minutes)?;
-    if existing_notes.split(',').any(|part| part.trim() == note) {
-        None
-    } else if existing_notes.is_empty() {
-        Some(note)
-    } else {
-        Some(format!("{existing_notes}, {note}"))
+    let desired = delay_note(delay_minutes);
+    let mut found = false;
+    let mut changed = false;
+    let mut notes = Vec::new();
+    for part in existing_notes.split(',') {
+        let note = part.trim();
+        if regex_is_match!(r"^(1 min|[2-9] mins|[1-9][0-9]+ mins) delay$", note) {
+            if found || Some(note) != desired.as_deref() {
+                changed = true;
+                continue;
+            }
+            found = true;
+        }
+        if !note.is_empty() {
+            notes.push(note);
+        }
     }
+    if let Some(note) = &desired && !found {
+        notes.push(note);
+        changed = true;
+    }
+    changed.then(|| notes.join(", "))
 }
 
 async fn delay_notes_update_for_row(
@@ -1352,10 +1319,6 @@ async fn delay_notes_update_for_row(
     row: usize,
     delay_minutes: i32,
 ) -> Result<Option<String>, Error> {
-    if delay_minutes <= 0 {
-        return Ok(None);
-    }
-
     let notes_range = format!("'Restream Signups'!{}{}", backend.notes_col, row);
     let notes_values =
         sheets::read_values_uncached(http_client, &backend.google_sheet_id, &notes_range).await?;
@@ -1518,7 +1481,7 @@ pub(crate) async fn export_race(
     // Generate export ID
     let export_id = generate_export_id(race, export);
 
-    // Calculate the exported start time, respecting a race-specific no_delay opt-out.
+    // Apply the matchup's stream delay to the exported start time.
     let delay_minutes =
         effective_delay_minutes(transaction, race, companion.as_ref(), export, event_data).await?;
     let export_start = start + chrono::Duration::minutes(delay_minutes as i64);
@@ -1598,7 +1561,11 @@ pub(crate) async fn export_race(
         // Row found in the sheet - update it in place.
         // This handles both the normal update path and orphaned rows from previously
         // failed inserts that never got a DB record written.
-        let notes = delay_notes_update_for_row(http_client, backend, row, delay_minutes).await?;
+        let notes = if export.delay_minutes > 0 || event::stream_delay::StreamDelayChoice::for_event(event_data).is_some() {
+            delay_notes_update_for_row(http_client, backend, row, delay_minutes).await?
+        } else {
+            None
+        };
         let updates = build_signup_row_updates(
             backend,
             row,
@@ -2081,7 +2048,16 @@ pub(crate) fn schedule_volunteer_api_call(
 
 #[cfg(test)]
 mod tests {
-    use super::is_orphaned_append_marker;
+    use super::{delay_notes_update, is_orphaned_append_marker};
+
+    #[test]
+    fn stream_delay_resync_updates_only_generated_delay_notes() {
+        assert_eq!(delay_notes_update("French audio", 10).as_deref(), Some("French audio, 10 mins delay"));
+        assert_eq!(delay_notes_update("French audio, 10 mins delay", 10), None);
+        assert_eq!(delay_notes_update("French audio, 10 mins delay", 0).as_deref(), Some("French audio"));
+        assert_eq!(delay_notes_update("1 min delay", 0).as_deref(), Some(""));
+        assert_eq!(delay_notes_update("5 mins delay, check delay with runner", 1).as_deref(), Some("check delay with runner, 1 min delay"));
+    }
 
     #[test]
     fn recognizes_orphaned_append_marker() {

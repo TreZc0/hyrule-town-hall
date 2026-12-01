@@ -6404,8 +6404,8 @@ impl RaceHandler<GlobalState> for Handler {
                         Err(msg) => pending_sends.push(PendingSend::Say(msg)),
                     }
                 }
-                if let Some(companion_race_id) = cal_event.race.companion_race_id {
-                    let companion_event = cal::Event {
+                let companion_event = if let Some(companion_race_id) = cal_event.race.companion_race_id {
+                    Some(cal::Event {
                         race: Race::from_id(
                             &mut transaction,
                             &ctx.global_state.http_client,
@@ -6414,7 +6414,11 @@ impl RaceHandler<GlobalState> for Handler {
                         .await
                         .to_racetime()?,
                         kind: cal::EventKind::Normal,
-                    };
+                    })
+                } else {
+                    None
+                };
+                if let Some(ref companion_event) = companion_event {
                     let companion_event_data = companion_event
                         .race
                         .event(&mut transaction)
@@ -6456,6 +6460,8 @@ impl RaceHandler<GlobalState> for Handler {
                         }
                     }
                 }
+                let room_delay = event::stream_delay::live_room_delay(&mut transaction, &cal_event, &event, companion_event.as_ref().map(|room| &room.race))
+                    .await.to_racetime()?;
                 if !matches!(
                     data.status.value,
                     RaceStatusValue::Pending | RaceStatusValue::InProgress
@@ -6513,6 +6519,9 @@ impl RaceHandler<GlobalState> for Handler {
                         welcome_message,
                         welcome_message_allow_ping,
                     ));
+                    if let Some(delay) = room_delay {
+                        pending_sends.push(PendingSend::Say(event::stream_delay::room_notice(delay)));
+                    }
                     if cal_event.race.custom_baseline.is_some() {
                         if let Some(mode) = cal_event.race.completed_mode(&event) {
                             pending_sends.push(PendingSend::Say(format!(
@@ -6665,7 +6674,7 @@ impl RaceHandler<GlobalState> for Handler {
                 // Pooled qualifiers use their own cutoff, including 0 to disable it.
                 let prevent_late_joins = event.prevent_late_joins
                     && !is_pooled_live_qualifier(&cal_event, &event);
-                let stream_delay = cal_event.race.stream_delay(&event);
+                let stream_delay = room_delay.unwrap_or_else(|| cal_event.race.stream_delay(&event));
                 if !stream_delay.is_zero()
                     || event.emulator_settings_reminder
                     || prevent_late_joins
@@ -8408,13 +8417,12 @@ pub(crate) async fn create_room(
                 .await
             {
                 Ok((access_token, _)) => {
-                    let info_user = if let Some(companion_race_id) =
-                        cal_event.race.companion_race_id
-                    {
-                        let companion =
-                            Race::from_id(&mut *transaction, http_client, companion_race_id)
-                                .await
-                                .to_racetime()?;
+                    let companion = if let Some(id) = cal_event.race.companion_race_id {
+                        Some(Race::from_id(&mut *transaction, http_client, id).await.to_racetime()?)
+                    } else {
+                        None
+                    };
+                    let info_user = if let Some(ref companion) = companion {
                         format!(
                             "{} / {}",
                             combined_room_member_title(
@@ -8423,7 +8431,7 @@ pub(crate) async fn create_room(
                                 &cal_event.race
                             )
                             .await?,
-                            combined_room_member_title(&mut *transaction, discord_ctx, &companion)
+                            combined_room_member_title(&mut *transaction, discord_ctx, companion)
                                 .await?,
                         )
                     } else {
@@ -8542,6 +8550,11 @@ pub(crate) async fn create_room(
                             .map(|config| snapshot.display_for_config(is_async, &config.for_display(&cal_event.race, event.draft_kind_str.is_some())))
                             .unwrap_or_else(|| snapshot.display(is_async));
                         format!("{info_user}\n{summary}")
+                    } else {
+                        info_user
+                    };
+                    let info_user = if let Some(delay) = event::stream_delay::live_room_delay(transaction, cal_event, event, companion.as_ref()).await.to_racetime()? {
+                        format!("{info_user}\n{}", event::stream_delay::room_notice(delay))
                     } else {
                         info_user
                     };

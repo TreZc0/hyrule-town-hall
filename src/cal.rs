@@ -3,7 +3,7 @@ use {
     crate::id::RoleBindings,
     crate::{
         discord_bot,
-        event::Tab,
+        event::{Tab, stream_delay},
         event::roles::{EffectiveRoleBinding, Signup, VolunteerSignupStatus},
         hash_icon::SpoilerLog,
         hash_icon_db::HashIconData,
@@ -4453,6 +4453,7 @@ pub(crate) async fn race_table(
     let mut companion_display_starts = HashMap::new();
     let mut combined_race_links = HashMap::new();
     let mut primary_races_by_companion = HashMap::new();
+    let mut combined_delay_teams = HashMap::new();
     if !displayed_race_ids.is_empty() {
         let combined_rows = sqlx::query!(
             r#"SELECT id AS "primary_id: Id<Races>", companion_race_id AS "companion_race_id: Id<Races>", start AS "start!"
@@ -4492,6 +4493,9 @@ pub(crate) async fn race_table(
             } else {
                 "linked race".to_owned()
             };
+            let teams = stream_delay::matchup_team_ids(&primary_race, Some(&companion_race));
+            combined_delay_teams.insert(row.primary_id, teams.clone());
+            combined_delay_teams.insert(companion_race_id, teams);
             if displayed_race_ids.contains(&i64::from(companion_race_id)) {
                 companion_display_starts.insert(
                     companion_race_id,
@@ -4530,6 +4534,46 @@ pub(crate) async fn race_table(
                 .then_with(|| race_a.game.cmp(&race_b.game))
                 .then_with(|| race_a.id.cmp(&race_b.id))
         });
+    }
+    let mut table_delays = HashMap::new();
+    let mut delay_choices = Vec::new();
+    for &race in &displayed_races {
+        if options.import_ctx.is_some()
+            || !matches!(race.schedule, RaceSchedule::Live { .. })
+            || matches!(race.entrants, Entrants::Open | Entrants::Count { .. })
+        {
+            continue;
+        }
+        let event = match event_cache.entry((race.series, &race.event)) {
+            hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            hash_map::Entry::Vacant(entry) => entry.insert(race.event(transaction).await?),
+        };
+        let delay = event.invitational_stream_delay;
+        if delay.is_zero() {
+            continue;
+        }
+        if let Some(choice) = stream_delay::StreamDelayChoice::for_event(event) {
+            let teams = combined_delay_teams
+                .remove(&race.id)
+                .unwrap_or_else(|| stream_delay::matchup_team_ids(race, None));
+            delay_choices.push((race.id, delay, choice, teams));
+        } else {
+            table_delays.insert(race.id, delay);
+        }
+    }
+    if !delay_choices.is_empty() {
+        let ids = delay_choices
+            .iter()
+            .flat_map(|(_, _, _, teams)| teams.iter().copied())
+            .unique()
+            .map(i64::from)
+            .collect_vec();
+        let answers = stream_delay::load_answers(transaction, &ids).await?;
+        for (race_id, delay, choice, teams) in delay_choices {
+            if choice.teams_use_delay(&teams, &answers) {
+                table_delays.insert(race_id, delay);
+            }
+        }
     }
     let mut displayed_teams = HashMap::new();
     for team in displayed_races.iter().flat_map(|race| race.teams()) {
@@ -4728,7 +4772,7 @@ pub(crate) async fn race_table(
                                     @if let Some((_, _, primary_title)) = companion_display_start {
                                         span(title = format!("Synced with {primary_title}. Original start: {} UTC.", start.format("%Y-%m-%d %H:%M"))) : " 🔗";
                                     }
-                                    @if show_event && options.show_multistreams && let delay = race.stream_delay(event) && !delay.is_zero() {
+                                    @if let Some(&delay) = table_delays.get(&race.id) {
                                         br;
                                         small {
                                             : "+ ";

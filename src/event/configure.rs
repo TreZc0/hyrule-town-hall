@@ -5,7 +5,7 @@ use {
     crate::{
         config::Config,
         discord_bot::PgSnowflake,
-        event::{Data, Tab, enter},
+        event::{Data, Tab, enter, stream_delay::StreamDelayChoice},
         prelude::*,
         racetime_bot::VersionedBranch,
         startgg,
@@ -4576,6 +4576,8 @@ fn req_type_label(type_str: &str) -> &'static str {
         "textField2" => "Text Field (2nd slot)",
         "yesNo" => "Yes/No Question",
         "booleanChoice" => "Boolean Choice",
+        "streamDelayOptOut" => "Stream delay by default (opt out)",
+        "streamDelayOptIn" => "Stream delay by agreement (opt in)",
         "radioChoice" => "Radio Choice",
         "rules" => "Rules Agreement",
         "poll" => "Poll",
@@ -4626,6 +4628,8 @@ fn req_type_tooltip(type_str: &str) -> &'static str {
         "radioChoice" => {
             "A never/random/always question stored under a custom key in the team's choices map. Seed generators can use it to apply a setting always, randomly, or never. Locked prevents changes after races begin."
         }
+        "streamDelayOptOut" => "Use the configured delay unless all runners agree to skip it. The live race room and ZSR export read the no_delay signup choice.",
+        "streamDelayOptIn" => "Use the configured delay only when all runners ask for it. The live race room and ZSR export read the stream_delay signup choice.",
         "rules" => {
             "Requires acknowledging the event rules. Links to the event info page or a custom document URL."
         }
@@ -4669,6 +4673,8 @@ fn req_type_default_json(type_str: &str) -> serde_json::Value {
             json!({"type": "textField2", "label": "Enter information here.", "long": false, "regex": "^.+$", "regexErrorMessages": {}, "fallbackErrorMessage": "This field is required."})
         }
         "yesNo" => json!({"type": "yesNo", "label": "Your question here"}),
+        "streamDelayOptOut" => json!({"type": "booleanChoice", "key": StreamDelayChoice::OptOut.key(), "label": "No delay OK?", "prompt": "Are you okay with racing without stream delay if all runners agree?", "locked": false}),
+        "streamDelayOptIn" => json!({"type": "booleanChoice", "key": StreamDelayChoice::OptIn.key(), "label": "Wants stream delay", "prompt": "Would you like stream delay if all runners agree to use it?", "locked": false}),
         "booleanChoice" => {
             json!({"type": "booleanChoice", "key": "my_choice", "label": "Your question here", "locked": false})
         }
@@ -4693,6 +4699,19 @@ fn req_type_default_json(type_str: &str) -> serde_json::Value {
             json!({"type": "external", "text": "Manual verification required.", "blocksSubmit": true})
         }
         _ => serde_json::Value::Null,
+    }
+}
+
+#[test]
+fn stream_delay_templates_create_unlocked_boolean_choices() {
+    for (template, expected_key) in [
+        ("streamDelayOptOut", "no_delay"),
+        ("streamDelayOptIn", "stream_delay"),
+    ] {
+        let req = req_type_default_json(template);
+        assert!(matches!(serde_json::from_value(req),
+            Ok(enter::Requirement::BooleanChoice { key, locked: false, prompt: Some(_), .. })
+                if key == expected_key));
     }
 }
 
@@ -4936,6 +4955,8 @@ async fn enter_flow_form(
                 "textField2",
                 "yesNo",
                 "booleanChoice",
+                "streamDelayOptOut",
+                "streamDelayOptIn",
                 "radioChoice",
                 "rules",
                 "poll",
@@ -5022,10 +5043,7 @@ async fn enter_flow_form(
                     h3 : "Quick-add radio choices from seed config";
                     p(style = "margin-bottom: 8px; font-size: 0.9em; color: var(--muted-text, #888);") : "These choices are defined in this event's seed config. Click Add to create a radioChoice requirement for each one; the label and key are pre-filled from the seed config.";
                     @for (choice_key, choice_label) in &choice_suggestions {
-                        @let already_added = requirements.iter().any(|r| {
-                            r.get("type").and_then(|v| v.as_str()) == Some("radioChoice")
-                            && r.get("key").and_then(|v| v.as_str()) == Some(choice_key.as_str())
-                        });
+                        @let already_added = event.has_custom_choice(choice_key);
                         div(style = "display: flex; align-items: center; gap: 10px; margin-bottom: 6px;") {
                             code(style = "min-width: 140px;") : choice_key;
                             span : choice_label;
@@ -5042,6 +5060,7 @@ async fn enter_flow_form(
                 }
 
                 h3 : "Add requirement";
+                p : "For stream delay, choose one restream template. Set the duration in event Setup and in the ZSR export’s Delay (minutes) field.";
                 : full_form(uri!(enter_flow_add(event.series, &*event.event)), csrf, html! {
                     fieldset {
                         label(for = "req_type") : "Type:";
@@ -5062,6 +5081,11 @@ async fn enter_flow_form(
                                 option(value = "yesNo") : "Yes/No Question";
                                 option(value = "booleanChoice") : "Boolean Choice";
                                 option(value = "radioChoice") : "Radio Choice";
+                            }
+                            optgroup(label = "Restream templates") {
+                                @for template in ["streamDelayOptOut", "streamDelayOptIn"] {
+                                    option(value = template, disabled? = StreamDelayChoice::for_event(&event).is_some()) : req_type_label(template);
+                                }
                             }
                             optgroup(label = "Agreements") {
                                 option(value = "rules") : "Rules Agreement";
@@ -5259,7 +5283,10 @@ pub(crate) async fn enter_flow_add(
             ))));
         }
         let new_req = req_type_default_json(&value.req_type);
-        if new_req.is_null() {
+        if new_req.is_null()
+            || (matches!(value.req_type.as_str(), "streamDelayOptIn" | "streamDelayOptOut")
+                && StreamDelayChoice::for_event(&data).is_some())
+        {
             return Ok(RedirectOrContent::Redirect(Redirect::to(uri!(
                 enter_flow_get(series, event)
             ))));
