@@ -1007,6 +1007,15 @@ pub(crate) async fn signups_sorted(
                 }
             }
             let teams = Team::for_event(&mut *transaction, data.series, &data.event).await?;
+            let mut team_choices: HashMap<_, _> = sqlx::query_as::<_, (Id<Teams>, Json<HashMap<String, String>>)>(
+                "SELECT id, custom_choices FROM teams WHERE series = $1 AND event = $2 AND NOT resigned",
+            )
+            .bind(data.series)
+            .bind(&*data.event)
+            .fetch_all(&mut **transaction)
+            .await?
+            .into_iter()
+            .collect();
             let mut user_teams = HashMap::new();
             for team in &teams {
                 let user = team
@@ -1071,13 +1080,16 @@ pub(crate) async fn signups_sorted(
                         .retain(|(_, _, source)| !matches!(source, RoundSource::Async(_)));
                 }
                 let user_opted_out = is_user_opted_out(&user);
+                let team = match &user {
+                    MemberUser::MidosHouse(user) => user_teams.remove(&user.id),
+                    MemberUser::RaceTime { .. } | MemberUser::Newcomer | MemberUser::Deleted => None,
+                };
+                let custom_choices = team.as_ref()
+                    .and_then(|team| team_choices.remove(&team.id))
+                    .map(|choices| choices.0)
+                    .unwrap_or_default();
                 signups.push(SignupsTeam {
-                    team: match &user {
-                        MemberUser::MidosHouse(user) => user_teams.remove(&user.id),
-                        MemberUser::RaceTime { .. }
-                        | MemberUser::Newcomer
-                        | MemberUser::Deleted => None,
-                    },
+                    team,
                     members: vec![SignupsMember {
                         role: Role::None,
                         is_confirmed: match &user {
@@ -1218,7 +1230,7 @@ pub(crate) async fn signups_sorted(
                             }
                         }
                     },
-                    custom_choices: HashMap::default(),
+                    custom_choices,
                     is_opted_out: user_opted_out,
                 });
             }
@@ -2952,6 +2964,42 @@ fn pooled_score_cell(
                                         }
                                     }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires HTH_TEST_DATABASE_URL pointing to a migrated *_test database"]
+async fn scored_entrants_show_updated_signup_choices() {
+    let pool = event::configuration::test_pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    let id: i64 = rng().random();
+    let slug = format!("delay-{:012x}", rng().random::<u64>() >> 16);
+    sqlx::query("INSERT INTO events (series, event, display_name, team_config, start) VALUES ('xkeys', $1, 'Choices test', 'solo', NOW() - INTERVAL '1 day')")
+        .bind(&slug).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO users (id, racetime_id, racetime_display_name) VALUES ($1, $2, 'Runner')")
+        .bind(id).bind(&slug).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO teams (id, series, event) VALUES ($1, 'xkeys', $2)")
+        .bind(id).bind(&slug).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO team_members (team, member, status, role) VALUES ($1, $1, 'created', 'none')")
+        .bind(id).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE events SET enter_flow = $2 WHERE series = 'xkeys' AND event = $1")
+        .bind(&slug).bind(json!({"requirements":[{"type":"booleanChoice","key":"no_delay","label":"No delay OK?"}]}))
+        .execute(&mut *tx).await.unwrap();
+
+    let data = Data::new(&mut tx, Series::Crosskeys, slug).await.unwrap().unwrap();
+    let mut cache = Cache::new(reqwest::Client::new());
+    for answer in [None, Some("yes"), Some("no")] {
+        if let Some(value) = answer {
+            sqlx::query("UPDATE teams SET custom_choices = $2 WHERE id = $1")
+                .bind(id).bind(json!({"no_delay": value})).execute(&mut *tx).await.unwrap();
+        }
+        let rows = signups_sorted(&mut tx, &mut cache, None, &data, false,
+            QualifierKind::Score(QualifierScoreKind::Standard), None, true, true).await.unwrap();
+        let row = rows.into_iter().exactly_one().ok().unwrap();
+        assert_eq!(row.team.unwrap().id, id.into());
+        assert_eq!(row.custom_choices.get("no_delay").map(String::as_str), answer);
+    }
+    tx.rollback().await.unwrap();
 }
 
 #[cfg(test)]
