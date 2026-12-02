@@ -21,7 +21,7 @@ pub(crate) async fn live_room_delay(
     let duration = room.race.stream_delay(event);
     if duration.is_zero()
         || choice
-            .race_uses_delay(transaction, &room.race, companion)
+            .race_uses_delay(transaction, &room.race, companion, event.allows_no_preference(choice.key()))
             .await?
     {
         Ok(Some(duration))
@@ -149,11 +149,14 @@ impl StreamDelayChoice {
         self,
         team_count: usize,
         answers: impl Iterator<Item = Option<&'a str>>,
+        allow_no_preference: bool,
     ) -> bool {
-        let agreed = answers
-            .filter(|answer| matches!(answer, Some("yes" | "always")))
-            .count();
-        let unanimous = team_count > 0 && agreed == team_count;
+        let (agreed, abstained) = answers.fold((0, 0), |(agreed, abstained), answer| match answer {
+            Some("yes" | "always") => (agreed + 1, abstained),
+            Some(super::enter::NO_PREFERENCE) if allow_no_preference => (agreed, abstained + 1),
+            _ => (agreed, abstained),
+        });
+        let unanimous = agreed > 0 && agreed + abstained == team_count;
         match self {
             Self::OptOut => !unanimous,
             Self::OptIn => unanimous,
@@ -165,6 +168,7 @@ impl StreamDelayChoice {
         transaction: &mut Transaction<'_, Postgres>,
         race: &Race,
         companion: Option<&Race>,
+        allow_no_preference: bool,
     ) -> sqlx::Result<bool> {
         if let Some(uses_delay) = frozen_decisions(transaction, &[i64::from(race.id)])
             .await?
@@ -175,19 +179,21 @@ impl StreamDelayChoice {
         let teams = matchup_team_ids(race, companion);
         let ids = teams.iter().copied().map(i64::from).collect_vec();
         let answers = load_answers(transaction, &ids).await?;
-        Ok(self.teams_use_delay(&teams, &answers))
+        Ok(self.teams_use_delay(&teams, &answers, allow_no_preference))
     }
 
     pub(crate) fn teams_use_delay(
         self,
         teams: &[Id<Teams>],
         answers: &HashMap<Id<Teams>, serde_json::Value>,
+        allow_no_preference: bool,
     ) -> bool {
         self.uses_delay(
             teams.len(),
             teams
                 .iter()
                 .map(|id| answers.get(id)?.get(self.key())?.as_str()),
+            allow_no_preference,
         )
     }
 }
@@ -305,6 +311,7 @@ pub(crate) async fn synchronize(
         .unique()
         .collect_vec();
     let answers = load_answers(transaction, &ids).await?;
+    let allow_no_preference = event.allows_no_preference(choice.key());
     let decisions = rows
         .iter()
         .map(|row| {
@@ -314,7 +321,7 @@ pub(crate) async fn synchronize(
             let uses_delay = frozen.map_or_else(
                 || {
                     let teams = row.team_ids.iter().copied().map(Id::from).collect_vec();
-                    choice.teams_use_delay(&teams, &answers)
+                    choice.teams_use_delay(&teams, &answers, allow_no_preference)
                 },
                 |previous| previous.individual_uses_delay,
             );
@@ -395,12 +402,14 @@ pub(super) async fn preference_notices(
         .unique()
         .collect_vec();
     let answers = load_answers(transaction, &ids).await?;
+    let allow_no_preference = event.allows_no_preference(choice.key());
     let old_answer = |id| answers.get(&Id::from(id))?.get(choice.key())?.as_str();
     let mut notices = Vec::new();
     for race in matchups {
         let before = choice.uses_delay(
             race.team_ids.len(),
             race.team_ids.iter().copied().map(old_answer),
+            allow_no_preference,
         );
         let after = choice.uses_delay(
             race.team_ids.len(),
@@ -411,6 +420,7 @@ pub(super) async fn preference_notices(
                     old_answer(id)
                 }
             }),
+            allow_no_preference,
         );
         if before != after {
             let game = race
@@ -492,7 +502,7 @@ mod tests {
         let slug = format!("delay-{:012x}", rng().random::<u64>() >> 16);
         sqlx::query("INSERT INTO events (series, event, display_name, team_config, enter_flow, invitational_stream_delay) VALUES ('xkeys', $1, 'Delay test', 'solo', $2, INTERVAL '10 minutes')")
             .bind(&slug)
-            .bind(json!({"requirements": [{"type":"booleanChoice", "label":"Delay", "key":"no_delay", "lockTiming":"scheduledLiveRace"}]}))
+            .bind(json!({"requirements": [{"type":"booleanChoice", "label":"Delay", "key":"no_delay", "lockTiming":"scheduledLiveRace", "allowNoPreference":true}]}))
             .execute(&mut *tx).await.unwrap();
         let ids = [rng().random::<i64>(), rng().random()];
         sqlx::query("INSERT INTO teams (id, series, event, custom_choices) SELECT id, 'xkeys', $2, '{\"no_delay\": \"yes\"}'::jsonb FROM unnest($1::bigint[]) AS id")
@@ -505,6 +515,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let choice = StreamDelayChoice::scheduled_for_event(&event).unwrap();
+        let notices = preference_notices(&mut tx, &event, choice, ids[1].into(), Some(super::super::enter::NO_PREFERENCE))
+            .await
+            .unwrap();
+        assert!(notices.is_empty());
+        sqlx::query("UPDATE teams SET custom_choices = $1 WHERE id = $2")
+            .bind(json!({"no_delay": super::super::enter::NO_PREFERENCE}))
+            .bind(ids[1])
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         lock_event(&mut tx, event.series, &slug).await.unwrap();
         let team = Id::from(ids[0]);
         let state = super::super::team_choice_races(&mut tx, event.series, &slug, team)
@@ -668,13 +688,29 @@ mod tests {
             (0, vec![], false),
         ] {
             assert_eq!(
-                StreamDelayChoice::OptIn.uses_delay(team_count, answers.iter().copied()),
+                StreamDelayChoice::OptIn.uses_delay(team_count, answers.iter().copied(), false),
                 unanimous
             );
             assert_eq!(
-                StreamDelayChoice::OptOut.uses_delay(team_count, answers.into_iter()),
+                StreamDelayChoice::OptOut.uses_delay(team_count, answers.into_iter(), false),
                 !unanimous
             );
+        }
+    }
+
+    #[test]
+    fn stream_delay_follows_the_other_answer_or_uses_the_template_default() {
+        let no_preference = Some(super::super::enter::NO_PREFERENCE);
+        for (answers, allow_no_preference, affirmative) in [
+            ([no_preference, Some("yes")], true, true),
+            ([Some("yes"), no_preference], true, true),
+            ([no_preference, Some("no")], true, false),
+            ([no_preference, no_preference], true, false),
+            ([no_preference, None], true, false),
+            ([no_preference, Some("yes")], false, false),
+        ] {
+            assert_eq!(StreamDelayChoice::OptIn.uses_delay(2, answers.into_iter(), allow_no_preference), affirmative);
+            assert_eq!(StreamDelayChoice::OptOut.uses_delay(2, answers.into_iter(), allow_no_preference), !affirmative);
         }
     }
 }

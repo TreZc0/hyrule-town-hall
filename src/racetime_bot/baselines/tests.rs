@@ -391,10 +391,10 @@ fn mutual_choices_resolve_once_and_patch_each_selected_baseline() {
                 } else {
                     ChoiceValue::Always
                 };
-                let choices = racetime_bot::resolve_choice_values([
-                    &json!({"option": a}),
-                    &json!({"option": b}),
-                ]);
+                let choices = racetime_bot::resolve_choice_values(&[
+                    json!({"option": a}),
+                    json!({"option": b}),
+                ], |_| false);
                 assert_eq!(choices.get("option").copied().unwrap_or_default(), expected);
                 for coin in [false, true] {
                     let mut calls = 0;
@@ -453,12 +453,12 @@ fn mutual_choices_resolve_once_and_patch_each_selected_baseline() {
         }
     }
     assert_eq!(
-        racetime_bot::resolve_choice_values([&json!({"x": "yes"}), &json!({"x": true})])["x"],
+        racetime_bot::resolve_choice_values(&[json!({"x": "yes"}), json!({"x": true})], |_| false)["x"],
         ChoiceValue::Always
     );
-    assert!(racetime_bot::resolve_choice_values([&json!({"x": "always"}), &json!({})]).is_empty());
+    assert!(racetime_bot::resolve_choice_values(&[json!({"x": "always"}), json!({})], |_| false).is_empty());
     assert!(
-        racetime_bot::resolve_choice_values([&json!({"x": "yes"}), &json!({"x": "no"})]).is_empty()
+        racetime_bot::resolve_choice_values(&[json!({"x": "yes"}), json!({"x": "no"})], |_| false).is_empty()
     );
     assert_eq!(
         config.baselines.as_ref().unwrap()["a"].base_settings["goal"],

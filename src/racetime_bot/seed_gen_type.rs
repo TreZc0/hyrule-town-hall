@@ -2,7 +2,6 @@
 use async_proto::Protocol;
 use {
     crate::{cal::Race, event::stream_delay::StreamDelayChoice},
-    itertools::Itertools as _,
     serde::{Deserialize, Serialize},
     sqlx::PgPool,
     std::collections::HashMap,
@@ -303,16 +302,16 @@ impl SeedGenType {
             let summary = if let Some(snapshot) = super::choice_resolution::read(db_pool, race.id).await.ok()? {
                 snapshot.without_stream_delay(delay_choice).scheduling_display(is_async, &display_config)
             } else {
-                let team_ids = race.teams_opt()?.map(|team| i64::from(team.id)).collect_vec();
-                if team_ids.len() < 2 {
+                let team_count = race.teams_opt()?.count();
+                if team_count < 2 {
                     return None;
                 }
-                let rows = sqlx::query_scalar::<_, serde_json::Value>("SELECT custom_choices FROM teams WHERE id = ANY($1)")
-                    .bind(&team_ids).fetch_all(db_pool).await.ok()?;
-                if rows.len() != team_ids.len() {
+                let mut connection = db_pool.acquire().await.ok()?;
+                let (answer_count, preferences) = super::choice_resolution::preferences_for_race(&mut connection, race).await.ok()?;
+                if answer_count != team_count {
                     return None;
                 }
-                super::choice_resolution::scheduling_preferences(&super::resolve_choice_values(&rows), &display_config, is_async)
+                super::choice_resolution::scheduling_preferences(&preferences, &display_config, is_async)
             };
             return Some(match baseline {
                 Some(baseline) => format!("{baseline}\n{summary}"),
@@ -375,19 +374,10 @@ impl SeedGenType {
                 snapshot.scheduling_display(false, &config)
             });
         }
-        let team_ids = race.teams().map(|t| t.id).collect_vec();
-        if team_ids.len() < 2 {
+        if race.teams().count() < 2 {
             return None;
         }
-        let rows = sqlx::query!(
-            "SELECT custom_choices FROM teams WHERE id = ANY($1)",
-            &team_ids as _
-        )
-        .fetch_all(executor)
-        .await
-        .ok()?;
-
-        let resolved = super::resolve_choice_values(rows.iter().map(|row| &row.custom_choices));
+        let (_, resolved) = super::choice_resolution::preferences_for_race(executor, race).await.ok()?;
         let seed_settings = super::owr_choices_description_with_labels(&resolved, &config, labels);
         match self {
             Self::AlttprDoorRando {

@@ -614,13 +614,30 @@ impl<'a> Data<'a> {
     }
 
     pub(crate) fn has_custom_choice(&self, choice_key: &str) -> bool {
-        self.enter_flow.as_ref().is_some_and(|flow| {
-            flow.iter_requirements().any(|req| match req {
-                enter::Requirement::BooleanChoice { key, .. }
-                | enter::Requirement::RadioChoice { key, .. } => key == choice_key,
-                _ => false,
-            })
-        })
+        self.choice_requirement(choice_key).is_some()
+    }
+
+    fn choice_requirement(&self, key: &str) -> Option<&enter::Requirement> {
+        self.enter_flow.as_ref()?.choice_requirement(key)
+    }
+
+    pub(crate) fn allows_no_preference(&self, key: &str) -> bool {
+        self.enter_flow.as_ref().is_some_and(|flow| flow.allows_no_preference(key))
+    }
+
+    fn validate_choice_answers(&self, answers: &HashMap<String, String>, context: &mut Context<'_>) {
+        for (key, answer) in answers {
+            let valid = self.choice_requirement(key).map_or_else(
+                || answer != enter::NO_PREFERENCE,
+                |req| req.choice_options().any(|(value, _)| value == answer),
+            );
+            if !valid {
+                context.push_error(
+                    form::Error::validation("Please select one of the options.")
+                        .with_name(format!("custom_choices[{key}]")),
+                );
+            }
+        }
     }
 
     pub(crate) fn is_single_race(&self) -> bool {
@@ -2364,42 +2381,22 @@ async fn status_page(
                                     @match item {
                                         enter::FlowDisplayItem::Section { section, depth } => : enter::section_heading(section, depth);
                                         enter::FlowDisplayItem::Requirement(requirement) => {
-                                        @if let enter::Requirement::BooleanChoice { key, label, prompt, locked, .. } = requirement {
-                                        @let field_name = format!("custom_choices[{key}]");
-                                        @let field_id_yes = format!("custom_choices[{key}]-yes");
-                                        @let field_id_no = format!("custom_choices[{key}]-no");
-                                        @let yes_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "yes"), |value| value == "yes");
-                                        @let no_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "no"), |value| value == "no");
-                                        @let is_locked = signup_choice_locked(key, *locked, delay_choice, choice_races);
-                                        : form_field(&field_name, &mut errors, html! {
-                                            label(for = &field_name) : prompt.as_ref().unwrap_or(label);
-                                            br;
-                                            input(id = &field_id_yes, type = "radio", name = &field_name, value = "yes", checked? = yes_checked, disabled? = is_locked);
-                                            label(for = &field_id_yes) : "Yes";
-                                            input(id = &field_id_no, type = "radio", name = &field_name, value = "no", checked? = no_checked, disabled? = is_locked);
-                                            label(for = &field_id_no) : "No";
-                                        });
-                                    }
-                                    @if let enter::Requirement::RadioChoice { key, label, prompt, locked, .. } = requirement {
-                                        @let field_name = format!("custom_choices[{key}]");
-                                        @let field_id_never = format!("custom_choices[{key}]-never");
-                                        @let field_id_random = format!("custom_choices[{key}]-random");
-                                        @let field_id_always = format!("custom_choices[{key}]-always");
-                                        @let never_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "never"), |value| value == "never");
-                                        @let random_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "random"), |value| value == "random");
-                                        @let always_checked = ctx.field_value(&*field_name).map_or_else(|| row.custom_choices.get(key).is_some_and(|v| v == "always"), |value| value == "always");
-                                        @let is_locked = signup_choice_locked(key, *locked, delay_choice, choice_races);
-                                        : form_field(&field_name, &mut errors, html! {
-                                            label(for = &field_name) : prompt.as_ref().unwrap_or(label);
-                                            br;
-                                            input(id = &field_id_never, type = "radio", name = &field_name, value = "never", checked? = never_checked, disabled? = is_locked);
-                                            label(for = &field_id_never) : "Never";
-                                            input(id = &field_id_random, type = "radio", name = &field_name, value = "random", checked? = random_checked, disabled? = is_locked);
-                                            label(for = &field_id_random) : "Random";
-                                            input(id = &field_id_always, type = "radio", name = &field_name, value = "always", checked? = always_checked, disabled? = is_locked);
-                                            label(for = &field_id_always) : "Always";
-                                        });
-                                    }
+                                            @if let enter::Requirement::BooleanChoice { key, label, prompt, locked, .. }
+                                                | enter::Requirement::RadioChoice { key, label, prompt, locked, .. } = requirement
+                                            {
+                                                @let field_name = format!("custom_choices[{key}]");
+                                                @let selected = ctx.field_value(field_name.as_str()).or_else(|| row.custom_choices.get(key).map(String::as_str));
+                                                @let is_locked = signup_choice_locked(key, *locked, delay_choice, choice_races);
+                                                : form_field(&field_name, &mut errors, html! {
+                                                    label(for = &field_name) : prompt.as_ref().unwrap_or(label);
+                                                    br;
+                                                    @for (value, label) in requirement.choice_options() {
+                                                        @let field_id = format!("{field_name}-{value}");
+                                                        input(id = &field_id, type = "radio", name = &field_name, value = value, checked? = selected == Some(value), disabled? = is_locked);
+                                                        label(for = &field_id) : label;
+                                                    }
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -2587,6 +2584,7 @@ pub(crate) async fn status_post(
         AND NOT resigned
     "#, data.series as _, &data.event, me.id as _).fetch_one(&mut *transaction).await?;
     Ok(if let Some(ref value) = form.value {
+        data.validate_choice_answers(&value.custom_choices, &mut form.context);
         if row.restream_consent && !value.restream_consent {
             //TODO check if restream consent can still be revoked according to tournament rules, offer to resign if not
             if Race::for_event(&mut transaction, http_client, &data)
@@ -3809,40 +3807,21 @@ async fn manage_team_page(
                         @match item {
                             enter::FlowDisplayItem::Section { section, depth } => : enter::section_heading(section, depth);
                             enter::FlowDisplayItem::Requirement(requirement) => {
-                            @if let enter::Requirement::BooleanChoice { key, label, prompt, .. } = requirement {
-                            @let field_name = format!("custom_choices[{key}]");
-                            @let field_id_yes = format!("choices-custom_choices[{key}]-yes");
-                            @let field_id_no = format!("choices-custom_choices[{key}]-no");
-                            @let yes_checked = choices_ctx.field_value(&*field_name).map_or_else(|| choices_row.custom_choices.get(key.as_str()).is_some_and(|v| v == "yes"), |v| v == "yes");
-                            @let no_checked = choices_ctx.field_value(&*field_name).map_or_else(|| choices_row.custom_choices.get(key.as_str()).is_some_and(|v| v == "no"), |v| v == "no");
-                            div {
-                                label : prompt.as_ref().unwrap_or(label);
-                                br;
-                                input(id = &field_id_yes, type = "radio", name = &field_name, value = "yes", checked? = yes_checked);
-                                label(for = &field_id_yes) : "Yes";
-                                input(id = &field_id_no, type = "radio", name = &field_name, value = "no", checked? = no_checked);
-                                label(for = &field_id_no) : "No";
-                            }
-                        }
-                        @if let enter::Requirement::RadioChoice { key, label, prompt, .. } = requirement {
-                            @let field_name = format!("custom_choices[{key}]");
-                            @let field_id_never = format!("choices-custom_choices[{key}]-never");
-                            @let field_id_random = format!("choices-custom_choices[{key}]-random");
-                            @let field_id_always = format!("choices-custom_choices[{key}]-always");
-                            @let never_checked = choices_ctx.field_value(&*field_name).map_or_else(|| choices_row.custom_choices.get(key.as_str()).is_some_and(|v| v == "never"), |v| v == "never");
-                            @let random_checked = choices_ctx.field_value(&*field_name).map_or_else(|| choices_row.custom_choices.get(key.as_str()).is_some_and(|v| v == "random"), |v| v == "random");
-                            @let always_checked = choices_ctx.field_value(&*field_name).map_or_else(|| choices_row.custom_choices.get(key.as_str()).is_some_and(|v| v == "always"), |v| v == "always");
-                            div {
-                                label : prompt.as_ref().unwrap_or(label);
-                                br;
-                                input(id = &field_id_never, type = "radio", name = &field_name, value = "never", checked? = never_checked);
-                                label(for = &field_id_never) : "Never";
-                                input(id = &field_id_random, type = "radio", name = &field_name, value = "random", checked? = random_checked);
-                                label(for = &field_id_random) : "Random";
-                                input(id = &field_id_always, type = "radio", name = &field_name, value = "always", checked? = always_checked);
-                                label(for = &field_id_always) : "Always";
-                            }
-                        }
+                                @if let enter::Requirement::BooleanChoice { key, label, prompt, .. }
+                                    | enter::Requirement::RadioChoice { key, label, prompt, .. } = requirement
+                                {
+                                    @let field_name = format!("custom_choices[{key}]");
+                                    @let selected = choices_ctx.field_value(field_name.as_str()).or_else(|| choices_row.custom_choices.get(key).map(String::as_str));
+                                    div {
+                                        label : prompt.as_ref().unwrap_or(label);
+                                        br;
+                                        @for (value, label) in requirement.choice_options() {
+                                            @let field_id = format!("choices-{field_name}-{value}");
+                                            input(id = &field_id, type = "radio", name = &field_name, value = value, checked? = selected == Some(value));
+                                            label(for = &field_id) : label;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -4083,35 +4062,7 @@ pub(crate) async fn manage_team_choices_post(
                 .with_name("confirm_override"),
             );
         }
-        if let Some(ref enter_flow) = data.enter_flow {
-            for req in enter_flow.iter_requirements() {
-                match req {
-                    enter::Requirement::BooleanChoice { key, .. } => {
-                        if let Some(val) = value.custom_choices.get(key.as_str()) {
-                            if val != "yes" && val != "no" {
-                                form.context.push_error(
-                                    form::Error::validation(format!(
-                                        "Invalid value for {key}: must be \"yes\" or \"no\"."
-                                    ))
-                                    .with_name(format!("custom_choices[{key}]")),
-                                );
-                            }
-                        }
-                    }
-                    enter::Requirement::RadioChoice { key, .. } => {
-                        if let Some(val) = value.custom_choices.get(key.as_str()) {
-                            if val != "never" && val != "random" && val != "always" {
-                                form.context.push_error(
-                                    form::Error::validation(format!("Invalid value for {key}: must be \"never\", \"random\", or \"always\"."))
-                                        .with_name(format!("custom_choices[{key}]")),
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        data.validate_choice_answers(&value.custom_choices, &mut form.context);
         if form.context.errors().next().is_some() {
             transaction.rollback().await?;
             RedirectOrContent::Content(

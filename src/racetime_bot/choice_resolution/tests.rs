@@ -111,6 +111,30 @@ fn saved_choices_are_only_visible_at_the_selected_reveal_stage() {
 }
 
 #[test]
+fn no_preference_defers_only_for_the_enabled_requirement() {
+    let abstains = json!({"option": event::enter::NO_PREFERENCE, "unrelated": "never"});
+    let allows_no_preference = |key: &str| key == "option";
+    for (answer, expected) in [
+        (json!({"option": "yes", "unrelated": "always"}), ChoiceValue::Always),
+        (json!({"option": "always"}), ChoiceValue::Always),
+        (json!({"option": "random"}), ChoiceValue::Random),
+        (json!({"option": "no"}), ChoiceValue::Never),
+        (json!({"option": "never"}), ChoiceValue::Never),
+        (abstains.clone(), ChoiceValue::Never),
+        (json!({}), ChoiceValue::Never),
+    ] {
+        for answers in [[abstains.clone(), answer.clone()], [answer, abstains.clone()]] {
+            let resolved = super::super::resolve_choice_values(&answers, allows_no_preference);
+            assert_eq!(resolved.get("option").copied().unwrap_or_default(), expected);
+            assert!(!resolved.contains_key("unrelated"));
+            assert!(!super::super::resolve_choice_values(&answers, |_| false).contains_key("option"));
+        }
+    }
+    let other_answers = [abstains, json!({"option": "always"}), json!({"option": "never"})];
+    assert!(!super::super::resolve_choice_values(&other_answers, allows_no_preference).contains_key("option"));
+}
+
+#[test]
 fn scheduling_threads_show_agreements_without_revealing_saved_random_outcomes() {
     for timing in [Timing::RoomOpening, Timing::SeedRolling] {
         let mut config = fixture(timing);
@@ -118,7 +142,7 @@ fn scheduling_threads_show_agreements_without_revealing_saved_random_outcomes() 
         let preferences = super::super::resolve_choice_values(&[
             json!({"option": "random", "boots": "always", "delay": "never"}),
             json!({"option": "always", "boots": "always", "delay": "always"}),
-        ]);
+        ], |_| false);
         let expected = "Agreed on: Boots, Use stream delay\nRandom Choice: Option";
         assert_eq!(scheduling_preferences(&preferences, &config, false), expected);
         assert_eq!(scheduling_preferences(&preferences, &config, true), "Agreed on: Boots\nRandom Choice: Option");
@@ -393,7 +417,7 @@ async fn database_timing_retries_concurrency_and_per_game_storage() {
         assert_eq!(b.unwrap().unwrap().resolved, first.unwrap());
     }
     // A seed generated early must never enqueue a scheduling-thread announcement.
-    sqlx::raw_sql("ALTER TABLE races ADD COLUMN series TEXT DEFAULT 'test', ADD COLUMN event TEXT DEFAULT 'test', ADD COLUMN scheduling_thread BIGINT DEFAULT 42, ADD COLUMN game SMALLINT, ADD COLUMN async_start1 TIMESTAMPTZ, ADD COLUMN seed_data JSONB DEFAULT '{}'::jsonb, ADD COLUMN ignored BOOLEAN DEFAULT FALSE; CREATE TABLE events (series TEXT, event TEXT, automated_asyncs BOOLEAN); INSERT INTO events VALUES ('test', 'test', TRUE);")
+    sqlx::raw_sql("ALTER TABLE races ADD COLUMN series TEXT DEFAULT 'test', ADD COLUMN event TEXT DEFAULT 'test', ADD COLUMN scheduling_thread BIGINT DEFAULT 42, ADD COLUMN game SMALLINT, ADD COLUMN async_start1 TIMESTAMPTZ, ADD COLUMN seed_data JSONB DEFAULT '{}'::jsonb, ADD COLUMN ignored BOOLEAN DEFAULT FALSE; CREATE TABLE events (series TEXT, event TEXT, automated_asyncs BOOLEAN, enter_flow JSONB); INSERT INTO events VALUES ('test', 'test', TRUE, NULL);")
         .execute(&pool).await.unwrap();
     let pending = sqlx::query_as::<_, (i64, Json<Snapshot>, i64, Option<i16>, bool)>(PENDING_ANNOUNCEMENTS)
         .fetch_all(&pool).await.unwrap();
@@ -495,6 +519,20 @@ async fn database_timing_retries_concurrency_and_per_game_storage() {
         let mut connection = pool.acquire().await.unwrap();
         assert_eq!(kind.settings_display_str(&mut connection, &race(7), &[], None).await.as_deref(), Some("This match will be played on base settings"));
     }
+    let no_preference_race = race(8);
+    sqlx::query("INSERT INTO events VALUES ($1, $2, FALSE, $3)")
+        .bind(no_preference_race.series)
+        .bind(&*no_preference_race.event)
+        .bind(json!({"requirements": [{"type": "radioChoice", "key": "option", "label": "Option", "allowNoPreference": true}]}))
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE teams SET custom_choices = CASE WHEN id = 1 THEN $1 ELSE $2 END")
+        .bind(json!({"option": event::enter::NO_PREFERENCE, "delay": event::enter::NO_PREFERENCE}))
+        .bind(json!({"option": "always", "delay": "always"}))
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO races (id, team1, team2) VALUES (8, 1, 2)").execute(&pool).await.unwrap();
+    let snapshot = for_seed(&pool, &no_preference_race, &config).await.unwrap().unwrap();
+    assert!(snapshot.resolved["option"]);
+    assert!(!snapshot.resolved["delay"]);
     sqlx::query("UPDATE races SET team2 = 3 WHERE id = 4")
         .execute(&pool)
         .await

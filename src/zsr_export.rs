@@ -1272,7 +1272,7 @@ async fn effective_delay_minutes(
 ) -> Result<i32, Error> {
     if export.delay_minutes > 0
         && let Some(choice) = event::stream_delay::StreamDelayChoice::for_event(event_data)
-        && !choice.race_uses_delay(transaction, race, companion).await?
+        && !choice.race_uses_delay(transaction, race, companion, event_data.allows_no_preference(choice.key())).await?
     {
         Ok(0)
     } else {

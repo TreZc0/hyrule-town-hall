@@ -2803,18 +2803,20 @@ pub(crate) async fn list(
                             @if let Some(ref enter_flow) = data.enter_flow {
                                 @for requirement in enter_flow.iter_requirements() {
                                     @match requirement {
-                                        enter::Requirement::BooleanChoice { key, .. } => td {
+                                        enter::Requirement::BooleanChoice { key, allow_no_preference, .. } => td {
                                             @match custom_choices.get(key).map(String::as_str) {
                                                 Some("yes") => : "✓";
                                                 Some("no") => : "✗";
+                                                Some(enter::NO_PREFERENCE) if *allow_no_preference => span(role = "img", aria_label = "No preference", title = "opponent decides") : "✓/✗";
                                                 _ => {}
                                             }
                                         }
-                                        enter::Requirement::RadioChoice { key, .. } => td {
+                                        enter::Requirement::RadioChoice { key, allow_no_preference, .. } => td {
                                             @match custom_choices.get(key).map(String::as_str) {
                                                 Some("always") => : "✓";
                                                 Some("random") => : "?";
                                                 Some("never") => : "✗";
+                                                Some(enter::NO_PREFERENCE) if *allow_no_preference => span(role = "img", aria_label = "No preference", title = "opponent decides") : "✓/✗";
                                                 _ => {}
                                             }
                                         }

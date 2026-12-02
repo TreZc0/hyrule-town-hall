@@ -4656,8 +4656,8 @@ fn req_type_tooltip(type_str: &str) -> &'static str {
     }
 }
 
-fn req_type_default_json(type_str: &str) -> serde_json::Value {
-    match type_str {
+fn req_type_default_json(type_str: &str, allow_no_preference: bool) -> serde_json::Value {
+    let mut requirement = match type_str {
         "raceTime" => json!({"type": "raceTime"}),
         "raceTimeInvite" => json!({"type": "raceTimeInvite", "invites": []}),
         "twitch" => json!({"type": "twitch"}),
@@ -4699,7 +4699,13 @@ fn req_type_default_json(type_str: &str) -> serde_json::Value {
             json!({"type": "external", "text": "Manual verification required.", "blocksSubmit": true})
         }
         _ => serde_json::Value::Null,
+    };
+    if allow_no_preference
+        && matches!(requirement["type"].as_str(), Some("booleanChoice" | "radioChoice"))
+    {
+        requirement["allowNoPreference"] = json!(true);
     }
+    requirement
 }
 
 #[test]
@@ -4708,14 +4714,43 @@ fn stream_delay_templates_create_unlocked_boolean_choices() {
         ("streamDelayOptOut", "no_delay"),
         ("streamDelayOptIn", "stream_delay"),
     ] {
-        let req = req_type_default_json(template);
+        let req = req_type_default_json(template, false);
         assert!(matches!(serde_json::from_value(req),
             Ok(enter::Requirement::BooleanChoice { key, locked: false, prompt: Some(_), .. })
                 if key == expected_key));
     }
 }
 
-fn req_summary(req: &serde_json::Value) -> String {
+#[test]
+fn choice_requirements_only_offer_no_preference_when_enabled() {
+    for kind in ["booleanChoice", "radioChoice", "streamDelayOptIn", "streamDelayOptOut", "yesNo"] {
+        for enabled in [false, true] {
+            let requirement: enter::Requirement =
+                serde_json::from_value(req_type_default_json(kind, enabled)).unwrap();
+            let expected = enabled && kind != "yesNo";
+            assert_eq!(requirement.allows_no_preference(), expected, "{kind}");
+            assert_eq!(
+                requirement.choice_options().any(|(value, _)| value == enter::NO_PREFERENCE),
+                expected,
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn choice_requirement_summary_shows_effective_lock_timing() {
+    let mut delay = json!({"type": "booleanChoice", "key": "no_delay", "label": "No delay OK?"});
+    assert!(req_summary(&delay, None).ends_with("Locks when a scheduling thread opens"));
+    assert!(req_summary(&delay, Some("no_delay")).ends_with("Locks when a live race is scheduled"));
+    delay["locked"] = json!(true);
+    assert!(req_summary(&delay, Some("no_delay")).ends_with("Locked for runners"));
+
+    let radio = json!({"type": "radioChoice", "key": "hard_mode", "label": "Hard mode"});
+    assert!(req_summary(&radio, Some("no_delay")).ends_with("Locks when a scheduling thread opens"));
+}
+
+fn req_summary(req: &serde_json::Value, scheduled_delay_key: Option<&str>) -> String {
     let type_str = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match type_str {
         "raceTimeInvite" => {
@@ -4789,11 +4824,19 @@ fn req_summary(req: &serde_json::Value) -> String {
             } else {
                 label.to_owned()
             };
-            if req.get("locked").and_then(|v| v.as_bool()).unwrap_or(false) {
-                format!("key={key}: {label_short} [locked]")
+            let timing = if req.get("locked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "Locked for runners"
+            } else if scheduled_delay_key == Some(key) {
+                "Locks when a live race is scheduled"
             } else {
-                format!("key={key}: {label_short}")
-            }
+                "Locks when a scheduling thread opens"
+            };
+            let no_preference = if req.get("allowNoPreference").and_then(|v| v.as_bool()).unwrap_or(false) {
+                " · Allows No preference"
+            } else {
+                ""
+            };
+            format!("key={key}: {label_short}{no_preference} · {timing}")
         }
         "rules" => req
             .get("document")
@@ -4978,7 +5021,7 @@ async fn enter_flow_form(
                 .map(|&t| format!("  d[{:?}] = {:?};\n", t, req_type_tooltip(t)))
                 .collect();
             let add_type_script = format!(
-                "(function(){{\n  var d = {{}};\n{js_entries}  var sel = document.getElementById('req_type');\n  var desc = document.getElementById('req-type-desc');\n  function update(){{ desc.textContent = d[sel.value] || ''; }}\n  sel.addEventListener('change', update);\n  update();\n}})();"
+                "(function(){{\n  var d = {{}};\n{js_entries}  var sel = document.getElementById('req_type');\n  var desc = document.getElementById('req-type-desc');\n  var preference = document.getElementById('add-choice-preference');\n  function update(){{\n    desc.textContent = d[sel.value] || '';\n    var isChoice = ['booleanChoice', 'radioChoice', 'streamDelayOptIn', 'streamDelayOptOut'].includes(sel.value);\n    preference.hidden = !isChoice;\n    preference.disabled = !isChoice;\n  }}\n  sel.addEventListener('change', update);\n  update();\n}})();"
             );
             html! {
                 h2 : "Configure Enter Flow";
@@ -4998,6 +5041,7 @@ async fn enter_flow_form(
 
                 h3 : "Requirements";
                 p : "Choose a section and edit order numbers, then save sections and order below. Swap two numbers to swap requirements, or use the arrows for immediate moves. Ungrouped requirements appear first; within each section, requirements follow their order numbers, followed by child sections. Arrow moves do not save pending field edits.";
+                @let scheduled_delay_key = StreamDelayChoice::scheduled_for_event(&event).map(StreamDelayChoice::key);
                 @if requirements.is_empty() {
                     p : "No requirements configured — all participants may sign up freely.";
                 } else {
@@ -5005,7 +5049,7 @@ async fn enter_flow_form(
                         @let type_str = req.get("type").and_then(|v| v.as_str()).unwrap_or("unknown");
                         @let label = req_type_label(type_str);
                         @let tooltip = req_type_tooltip(type_str);
-                        @let summary = req_summary(req);
+                        @let summary = req_summary(req, scheduled_delay_key);
                         div(style = "border: 1px solid var(--border); border-radius: 4px; padding: 10px 14px; margin-bottom: 8px; background: var(--bg-surface); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;") {
                             div {
                                 strong {
@@ -5055,6 +5099,10 @@ async fn enter_flow_form(
                                 : full_form(uri!(enter_flow_add_radio_choice(event.series, &*event.event)), csrf, html! {
                                     input(type = "hidden", name = "key", value = choice_key);
                                     input(type = "hidden", name = "label", value = choice_label);
+                                    label {
+                                        input(type = "checkbox", name = "allow_no_preference");
+                                        : " Allow “No preference”";
+                                    }
                                 }, vec![], "Add");
                             }
                         }
@@ -5105,6 +5153,12 @@ async fn enter_flow_form(
                             }
                         }
                         p(id = "req-type-desc", style = "margin: 6px 0 0; font-style: italic; color: var(--muted-text, #888); min-height: 1.4em;") {}
+                        fieldset(id = "add-choice-preference") {
+                            label {
+                                input(type = "checkbox", name = "allow_no_preference");
+                                : " Allow “No preference”";
+                            }
+                        }
                     }
                 }, vec![], "Add");
                 script { : RawHtml(&add_type_script); }
@@ -5260,6 +5314,8 @@ pub(crate) struct EnterFlowAddForm {
     csrf: String,
     #[field(default = String::new())]
     req_type: String,
+    #[field(default = false)]
+    allow_no_preference: bool,
 }
 
 #[rocket::post("/event/<series>/<event>/configure/enter-flow/add", data = "<form>")]
@@ -5284,7 +5340,7 @@ pub(crate) async fn enter_flow_add(
                 enter_flow_get(series, event)
             ))));
         }
-        let new_req = req_type_default_json(&value.req_type);
+        let new_req = req_type_default_json(&value.req_type, value.allow_no_preference);
         if new_req.is_null()
             || (matches!(value.req_type.as_str(), "streamDelayOptIn" | "streamDelayOptOut")
                 && StreamDelayChoice::for_event(&data).is_some())
@@ -5315,6 +5371,8 @@ pub(crate) struct EnterFlowAddRadioChoiceForm {
     key: String,
     #[field(default = String::new())]
     label: String,
+    #[field(default = false)]
+    allow_no_preference: bool,
 }
 
 #[rocket::post(
@@ -5345,8 +5403,11 @@ pub(crate) async fn enter_flow_add_radio_choice(
         let key = value.key.trim();
         let label = value.label.trim();
         if !key.is_empty() && !label.is_empty() {
-            let new_req =
+            let mut new_req =
                 json!({"type": "radioChoice", "key": key, "label": label, "locked": false});
+            if value.allow_no_preference {
+                new_req["allowNoPreference"] = json!(true);
+            }
             let mut flow = load_flow_json(&mut transaction, series, event).await?;
             if let Some(reqs) = flow.get_mut("requirements").and_then(|v| v.as_array_mut()) {
                 reqs.push(new_req);
@@ -5508,6 +5569,8 @@ pub(crate) struct EnterFlowEditForm {
     prompt: String,
     #[field(default = false)]
     locked: bool,
+    #[field(default = false)]
+    allow_no_preference: bool,
     #[field(default = String::new())]
     lock_timing: String,
     #[field(default = String::new())]
@@ -5658,6 +5721,9 @@ fn build_requirement_json(
                 errors.push(("label".into(), "Label is required.".into()));
             }
             let mut obj = json!({"type": type_str, "key": key, "label": label, "locked": v.locked});
+            if v.allow_no_preference {
+                obj["allowNoPreference"] = json!(true);
+            }
             match v.lock_timing.as_str() {
                 "" | "schedulingThread" => {}
                 "scheduledLiveRace" if StreamDelayChoice::is_key(key) => {
@@ -6008,6 +6074,11 @@ async fn enter_flow_edit_form(
                 .unwrap_or_default();
             let cur_locked = req.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
             let locked_checked = ctx.field_value("locked").map_or(cur_locked, |v| v == "on");
+            let allow_no_preference = if ctx.field_value("key").is_some() {
+                ctx.field_value("allow_no_preference") == Some("on")
+            } else {
+                req.get("allowNoPreference").and_then(|v| v.as_bool()).unwrap_or(false)
+            };
             let lock_timing = ctx.field_value("lock_timing").or_else(|| req.get("lockTiming").and_then(|v| v.as_str())).unwrap_or("schedulingThread");
             let help = if type_str == "radioChoice" {
                 "Stored in the team's custom_choices map as never, random, or always. Use lowercase with underscores, e.g. hard_mode"
@@ -6032,6 +6103,10 @@ async fn enter_flow_edit_form(
                 : form_field("locked", &mut errors, html! {
                     input(type = "checkbox", id = "locked", name = "locked", checked? = locked_checked.then_some(""));
                     label(for = "locked") : "Keep this choice locked for runners";
+                });
+                : form_field("allow_no_preference", &mut errors, html! {
+                    input(type = "checkbox", id = "allow_no_preference", name = "allow_no_preference", checked? = allow_no_preference);
+                    label(for = "allow_no_preference") : "Allow “No preference”";
                 });
                 @if StreamDelayChoice::is_key(ctx.field_value("key").unwrap_or(cur_key)) {
                     : form_field("lock_timing", &mut errors, html! {

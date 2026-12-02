@@ -41,6 +41,39 @@ pub(crate) fn config(kind: &SeedGenType) -> Option<&OwrEventConfig> {
     }
 }
 
+pub(crate) async fn preferences_for_race(
+    connection: &mut sqlx::PgConnection,
+    race: &Race,
+) -> sqlx::Result<(usize, HashMap<String, ChoiceValue>)> {
+    let teams = race.teams().map(|team| i64::from(team.id)).collect_vec();
+    let answers = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT custom_choices FROM teams WHERE id = ANY($1)",
+    )
+    .bind(&teams)
+    .fetch_all(&mut *connection)
+    .await?;
+    let has_no_preference = answers
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+        .any(|answers| answers.values().any(|answer| answer.as_str() == Some(event::enter::NO_PREFERENCE)));
+    let flow = if has_no_preference {
+        sqlx::query_scalar::<_, Option<Json<event::enter::Flow>>>(
+            "SELECT enter_flow FROM events WHERE series = $1 AND event = $2",
+        )
+        .bind(race.series)
+        .bind(&*race.event)
+        .fetch_optional(&mut *connection)
+        .await?
+        .flatten()
+    } else {
+        None
+    };
+    let preferences = super::resolve_choice_values(&answers, |key| {
+        flow.as_ref().is_some_and(|flow| flow.0.allows_no_preference(key))
+    });
+    Ok((answers.len(), preferences))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     teams: Vec<i64>,
@@ -270,14 +303,8 @@ pub(crate) async fn fixed_rules_for_race(
         }
         snapshot.preferences
     } else {
-        let teams = race.teams().map(|team| i64::from(team.id)).collect_vec();
-        let rows = sqlx::query_scalar::<_, serde_json::Value>(
-            "SELECT custom_choices FROM teams WHERE id = ANY($1)",
-        )
-        .bind(&teams)
-        .fetch_all(pool)
-        .await?;
-        super::resolve_choice_values(&rows)
+        let mut connection = pool.acquire().await?;
+        preferences_for_race(&mut connection, race).await?.1
     };
     let rules = config.choices.as_object().into_iter().flatten()
         .sorted_by_key(|(key, _)| key.as_str())
@@ -386,18 +413,12 @@ pub(crate) async fn ensure(
         }
         return Ok(None);
     }
-    let rows = sqlx::query_scalar::<_, serde_json::Value>(
-        "SELECT custom_choices FROM teams WHERE id = ANY($1)",
-    )
-    .bind(&teams)
-    .fetch_all(&mut **transaction)
-    .await?;
-    if rows.len() != teams.len() {
+    let (answer_count, preferences) = preferences_for_race(&mut **transaction, race).await?;
+    if answer_count != teams.len() {
         return Err(sqlx::Error::Protocol(
             "A participant is missing while resolving race choices.".into(),
         ));
     }
-    let preferences = super::resolve_choice_values(&rows);
     let all_choices = OwrEventConfig {
         choices: config.choice_definitions().clone(),
         ..OwrEventConfig::default()

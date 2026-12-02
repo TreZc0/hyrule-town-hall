@@ -6231,16 +6231,9 @@ pub(crate) async fn create_scheduling_thread<'a>(
         choice_requirements.retain(|(key, _)| *key != choice.key());
     }
     if event.seed_gen_type.as_ref().and_then(racetime_bot::choice_resolution::config).is_none() && !choice_requirements.is_empty() {
-        let team_ids = race.teams().map(|t| t.id).collect_vec();
-        if team_ids.len() > 1 {
-            let rows = sqlx::query!(
-                "SELECT custom_choices FROM teams WHERE id = ANY($1)",
-                team_ids as _
-            )
-            .fetch_all(&mut *transaction)
-            .await?;
-            let choices =
-                racetime_bot::resolve_choice_values(rows.iter().map(|row| &row.custom_choices));
+        if race.teams().count() > 1 {
+            let (_, choices) =
+                racetime_bot::choice_resolution::preferences_for_race(&mut *transaction, race).await?;
             let agreed = choice_requirements
                 .into_iter()
                 .filter_map(|(key, label)| {
@@ -6262,7 +6255,7 @@ pub(crate) async fn create_scheduling_thread<'a>(
     if let Some(choice) = managed_delay {
         if let Some(teams) = race.teams_opt() {
             if teams.count() > 0 && !matches!(race.schedule, RaceSchedule::Async { .. }) {
-                let uses_delay = choice.race_uses_delay(&mut transaction, race, None).await?;
+                let uses_delay = choice.race_uses_delay(&mut transaction, race, None, event.allows_no_preference(choice.key())).await?;
                 let delay = event::stream_delay::delay_label(race.stream_delay(&event), uses_delay);
                 content.push_line("");
                 content.push_line("");

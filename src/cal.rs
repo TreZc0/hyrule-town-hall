@@ -4568,7 +4568,7 @@ pub(crate) async fn race_table(
             let teams = combined_delay_teams
                 .remove(&race.id)
                 .unwrap_or_else(|| stream_delay::matchup_team_ids(race, None));
-            delay_choices.push((race.id, delay, choice, teams));
+            delay_choices.push((race.id, delay, choice, teams, event.allows_no_preference(choice.key())));
         } else {
             table_delays.insert(race.id, delay);
         }
@@ -4576,13 +4576,13 @@ pub(crate) async fn race_table(
     if !delay_choices.is_empty() {
         let ids = delay_choices
             .iter()
-            .flat_map(|(_, _, _, teams)| teams.iter().copied())
+            .flat_map(|(_, _, _, teams, _)| teams.iter().copied())
             .unique()
             .map(i64::from)
             .collect_vec();
         let answers = stream_delay::load_answers(transaction, &ids).await?;
-        for (race_id, delay, choice, teams) in delay_choices {
-            if choice.teams_use_delay(&teams, &answers) {
+        for (race_id, delay, choice, teams, allow_no_preference) in delay_choices {
+            if choice.teams_use_delay(&teams, &answers, allow_no_preference) {
                 table_delays.insert(race_id, delay);
             }
         }

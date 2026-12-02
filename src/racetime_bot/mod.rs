@@ -3392,39 +3392,33 @@ impl ChoiceValue {
     }
 }
 
-pub(crate) fn resolve_choice_values<'a>(
-    choices: impl IntoIterator<Item = &'a serde_json::Value>,
+fn resolve_choice_values(
+    choices: &[serde_json::Value],
+    allows_no_preference: impl Fn(&str) -> bool,
 ) -> HashMap<String, ChoiceValue> {
-    let mut choices = choices.into_iter();
-    let Some(first) = choices.next() else {
-        return HashMap::default();
-    };
-    let mut resolved = HashMap::default();
-    if let Some(obj) = first.as_object() {
-        for (key, value) in obj {
-            if let Some(value) = ChoiceValue::from_json_value(value) {
-                if value != ChoiceValue::Never {
-                    resolved.insert(key.clone(), value);
-                }
-            }
-        }
-    }
-    for choices in choices {
-        let keys = resolved.keys().cloned().collect_vec();
-        for key in keys {
-            let next = choices
-                .get(&key)
-                .and_then(ChoiceValue::from_json_value)
+    let keys: HashSet<_> = choices
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+        .flat_map(|answers| answers.keys())
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let value = choices
+                .iter()
+                .filter_map(|answers| {
+                    let answer = answers.get(key);
+                    if answer.and_then(serde_json::Value::as_str) == Some(event::enter::NO_PREFERENCE)
+                        && allows_no_preference(key)
+                    {
+                        return None;
+                    }
+                    Some(answer.and_then(ChoiceValue::from_json_value).unwrap_or_default())
+                })
+                .min()
                 .unwrap_or_default();
-            let value = resolved[&key].min(next);
-            if value == ChoiceValue::Never {
-                resolved.remove(&key);
-            } else {
-                resolved.insert(key, value);
-            }
-        }
-    }
-    resolved
+            (value != ChoiceValue::Never).then(|| (key.clone(), value))
+        })
+        .collect()
 }
 
 pub(crate) fn format_choice_label(label: &str, value: ChoiceValue) -> Option<String> {
@@ -3817,16 +3811,11 @@ pub(crate) async fn owr_choices_for_race(
     if let Some(snapshot) = choice_resolution::read(db_pool, race.id).await.expect("failed to read saved race choices") {
         return snapshot.values();
     }
-    let team_ids = race.teams().map(|t| t.id).collect_vec();
-    let rows = sqlx::query!(
-        "SELECT custom_choices FROM teams WHERE id = ANY($1)",
-        team_ids as _
-    )
-    .fetch_all(db_pool)
-    .await
-    .expect("failed to read team choices for OWR race");
-
-    resolve_choice_values(rows.iter().map(|row| &row.custom_choices))
+    let mut connection = db_pool.acquire().await.expect("failed to acquire connection for OWR choices");
+    let (_, choices) = choice_resolution::preferences_for_race(&mut connection, race)
+        .await
+        .expect("failed to read team choices for OWR race");
+    choices
 }
 
 pub(crate) fn owr_choices_description_with_labels(
@@ -4396,17 +4385,11 @@ impl AlttprDeRaceOptions {
             })
         });
 
-        // Get custom choices from teams
-        let teams = race.teams();
-        let team_rows = sqlx::query!(
-            "SELECT custom_choices FROM teams WHERE id = ANY($1)",
-            teams.map(|team| team.id).collect_vec() as _
-        )
-        .fetch_all(db_pool)
-        .await
-        .expect("Database read failed");
-
-        let resolved = resolve_choice_values(team_rows.iter().map(|row| &row.custom_choices));
+        let (_, resolved) = {
+            let mut connection = db_pool.acquire().await.expect("failed to acquire connection for door rando choices");
+            choice_resolution::preferences_for_race(&mut connection, race).await
+                .expect("Database read failed")
+        };
         let custom_choices = HashMap::new();
         let mut choices = Vec::new();
         // Handle pool settings with explicit priority: expert (2) > hard (1)

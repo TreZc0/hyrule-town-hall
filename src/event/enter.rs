@@ -10,7 +10,7 @@ use {
 };
 
 #[derive(Debug, Clone)]
-pub(super) struct Flow {
+pub(crate) struct Flow {
     pub(crate) sections: Vec<Section>,
     requirements: Vec<RequirementEntry>,
     opens: Option<DateTime<Utc>>,
@@ -121,6 +121,16 @@ impl<'de> Deserialize<'de> for Flow {
 }
 
 impl Flow {
+    pub(super) fn choice_requirement(&self, key: &str) -> Option<&Requirement> {
+        self.iter_requirements()
+            .find(|req| req.choice_key() == Some(key))
+    }
+
+    pub(crate) fn allows_no_preference(&self, key: &str) -> bool {
+        self.choice_requirement(key)
+            .is_some_and(Requirement::allows_no_preference)
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self
             .opens
@@ -286,7 +296,11 @@ fn choice_help_insertion_index(items: &[FlowDisplayItem<'_>]) -> Option<usize> {
     )
 }
 
-fn choice_help(has_boolean_choices: bool, has_radio_choices: bool) -> RawHtml<String> {
+fn choice_help(
+    has_boolean_choices: bool,
+    has_radio_choices: bool,
+    has_no_preference: bool,
+) -> RawHtml<String> {
     html! {
         aside(class = "enter-choice-help") {
             h4 : "How these choices work";
@@ -309,10 +323,18 @@ fn choice_help(has_boolean_choices: bool, has_radio_choices: bool) -> RawHtml<St
                     : " vetoes it for the match.";
                 }
             }
+            @if has_no_preference {
+                p {
+                    strong : "No preference";
+                    : " lets the other participants’ answers decide. If everyone chooses No preference, the default applies.";
+                }
+            }
             p : "Event rules determine which options apply when choices conflict or depend on the selected mode.";
         }
     }
 }
+
+pub(crate) const NO_PREFERENCE: &str = "no_preference";
 
 /// Requirements to enter an event
 #[serde_as]
@@ -402,6 +424,8 @@ pub(crate) enum Requirement {
         locked: bool,
         #[serde(default)]
         lock_timing: ChoiceLockTiming,
+        #[serde(default)]
+        allow_no_preference: bool,
     },
     /// Must answer a custom never/random/always question, stored in `custom_choices`
     #[serde(rename_all = "camelCase")]
@@ -417,6 +441,8 @@ pub(crate) enum Requirement {
         locked: bool,
         #[serde(default)]
         lock_timing: ChoiceLockTiming,
+        #[serde(default)]
+        allow_no_preference: bool,
     },
     /// Must agree to the event rules
     Rules { document: Option<Url> },
@@ -488,6 +514,37 @@ enum RequirementDisplay {
 }
 
 impl Requirement {
+    pub(super) fn choice_key(&self) -> Option<&str> {
+        match self {
+            Self::BooleanChoice { key, .. } | Self::RadioChoice { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    pub(super) fn allows_no_preference(&self) -> bool {
+        matches!(
+            self,
+            Self::BooleanChoice { allow_no_preference: true, .. }
+                | Self::RadioChoice { allow_no_preference: true, .. }
+        )
+    }
+
+    pub(super) fn choice_options(&self) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
+        let options: &[(&str, &str)] = match self {
+            Self::BooleanChoice { .. } => &[("yes", "Yes"), ("no", "No")],
+            Self::RadioChoice { .. } => &[
+                ("never", "Never"),
+                ("random", "Random"),
+                ("always", "Always"),
+            ],
+            _ => &[],
+        };
+        options.iter().copied().chain(
+            self.allows_no_preference()
+                .then_some((NO_PREFERENCE, "No preference")),
+        )
+    }
+
     async fn is_checked(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
@@ -914,15 +971,7 @@ impl Requirement {
                 let field_name = format!("custom_choices[{key}]");
                 let display = prompt.as_ref().unwrap_or(label).clone();
                 let selected = defaults.field_value(&field_name).map(str::to_owned);
-                let options: &[(&str, &str)] = if matches!(self, Self::BooleanChoice { .. }) {
-                    &[("yes", "Yes"), ("no", "No")]
-                } else {
-                    &[
-                        ("never", "Never"),
-                        ("random", "Random"),
-                        ("always", "Always"),
-                    ]
-                };
+                let options = self.choice_options();
                 RequirementStatus {
                     blocks_submit: false,
                     html_content: Box::new(move |errors| {
@@ -933,7 +982,7 @@ impl Requirement {
                                     div(class = "enter-choice-options") {
                                         @for (value, label) in options {
                                             label(class = "enter-choice-option") {
-                                                input(type = "radio", name = &field_name, value = value, checked? = selected.as_deref() == Some(*value));
+                                                input(type = "radio", name = &field_name, value = value, checked? = selected.as_deref() == Some(value));
                                                 span : label;
                                             }
                                         }
@@ -1347,20 +1396,8 @@ impl Requirement {
                     );
                 }
             }
-            Self::BooleanChoice { key, .. } => {
+            Self::BooleanChoice { key, .. } | Self::RadioChoice { key, .. } => {
                 if !value.custom_choices.contains_key(key) {
-                    form_ctx.push_error(
-                        form::Error::validation("Please select one of the options.")
-                            .with_name(format!("custom_choices[{key}]")),
-                    );
-                }
-            }
-            Self::RadioChoice { key, .. } => {
-                if !value
-                    .custom_choices
-                    .get(key)
-                    .is_some_and(|value| matches!(value.as_str(), "never" | "random" | "always"))
-                {
                     form_ctx.push_error(
                         form::Error::validation("Please select one of the options.")
                             .with_name(format!("custom_choices[{key}]")),
@@ -1734,7 +1771,8 @@ pub(crate) async fn enter_form(
                             let has_radio_choices = flow.iter_requirements().any(|requirement| matches!(requirement, Requirement::RadioChoice { .. }));
                             for (i, item) in display_items.into_iter().enumerate() {
                                 if choice_help_index == Some(i) {
-                                    requirements_display.push(RequirementDisplay::Content(choice_help(has_boolean_choices, has_radio_choices)));
+                                    let has_no_preference = flow.iter_requirements().any(Requirement::allows_no_preference);
+                                    requirements_display.push(RequirementDisplay::Content(choice_help(has_boolean_choices, has_radio_choices, has_no_preference)));
                                 }
                                 match item {
                                     FlowDisplayItem::Section { section, depth } => requirements_display.push(RequirementDisplay::Content(section_heading(section, depth))),
@@ -2065,6 +2103,7 @@ pub(crate) async fn post(
     let mut form = form.into_inner();
     form.verify(&csrf);
     if let Some(ref value) = form.value {
+        data.validate_choice_answers(&value.custom_choices, &mut form.context);
         let signup_window_open = match data
             .enter_flow
             .as_ref()
