@@ -1,6 +1,7 @@
 use crate::{
     event::teams::{self, SignupsTeam},
     prelude::*,
+    racetime_bot::{ChoiceValue, choice_resolution},
 };
 
 #[cfg(test)]
@@ -936,7 +937,7 @@ impl Draft {
                 team_ids
             }
         };
-        Ok(Self::for_next_game(transaction, kind, high_seed, low_seed).await?)
+        Ok(Self::for_next_game(transaction, kind, event, high_seed, low_seed).await?)
     }
 
     pub(crate) async fn reset(
@@ -962,7 +963,7 @@ impl Draft {
                 .ok_or(sqlx::Error::RowNotFound)?;
             Ok(Self {
                 bracket_seeded: self.bracket_seeded,
-                ..Self::for_next_game(transaction, kind, self.high_seed, low_seed.id).await?
+                ..Self::for_next_game(transaction, kind, event, self.high_seed, low_seed.id).await?
             })
         }
     }
@@ -970,6 +971,7 @@ impl Draft {
     pub(crate) async fn for_next_game(
         transaction: &mut Transaction<'_, Postgres>,
         kind: &Kind,
+        event: &event::Data<'_>,
         loser: Id<Teams>,
         winner: Id<Teams>,
     ) -> sqlx::Result<Self> {
@@ -991,33 +993,28 @@ impl Draft {
                         || winner == Id::from(17814073240662869290_u64))
                     .then_some((Cow::Borrowed("special_csmc"), Cow::Borrowed("yes"))),
                 ),
-                Kind::RslS7 => {
-                    let team_rows = sqlx::query!(
-                        "SELECT lite_ok FROM teams WHERE id = $1 OR id = $2",
-                        loser as _,
-                        winner as _
+                Kind::RslS7 | Kind::TournoiFrancoS3 | Kind::TournoiFrancoS4 | Kind::TournoiFrancoS5 => {
+                    let teams = [i64::from(loser), i64::from(winner)];
+                    let (answer_count, preferences) = choice_resolution::preferences_for_teams(
+                        &mut **transaction,
+                        event.series,
+                        &event.event,
+                        &teams,
                     )
-                    .fetch_all(&mut **transaction)
                     .await?;
-                    let lite_ok = team_rows.iter().all(|row| row.lite_ok);
-                    collect![as HashMap<_, _>:
-                        Cow::Borrowed("lite_ok") => Cow::Borrowed(if lite_ok { "ok" } else { "no" }),
-                    ]
-                }
-                Kind::TournoiFrancoS3 | Kind::TournoiFrancoS4 | Kind::TournoiFrancoS5 => {
-                    let team_rows = sqlx::query!(
-                        "SELECT hard_settings_ok, mq_ok FROM teams WHERE id = $1 OR id = $2",
-                        loser as _,
-                        winner as _
-                    )
-                    .fetch_all(&mut **transaction)
-                    .await?;
-                    let hard_settings_ok = team_rows.iter().all(|row| row.hard_settings_ok);
-                    let mq_ok = team_rows.iter().all(|row| row.mq_ok);
-                    collect![as HashMap<_, _>:
-                        Cow::Borrowed("hard_settings_ok") => Cow::Borrowed(if hard_settings_ok { "ok" } else { "no" }),
-                        Cow::Borrowed("mq_ok") => Cow::Borrowed(if mq_ok { "ok" } else { "no" }),
-                    ]
+                    // Keep the existing keys in saved draft state.
+                    let keys: &[(&str, &str)] = if matches!(kind, Kind::RslS7) {
+                        &[("lite", "lite_ok")]
+                    } else {
+                        &[("hard_settings", "hard_settings_ok"), ("mq", "mq_ok")]
+                    };
+                    keys.iter()
+                        .map(|&(choice_key, draft_key)| {
+                            let allowed = answer_count == teams.len()
+                                && preferences.get(choice_key) == Some(&ChoiceValue::Always);
+                            (Cow::Borrowed(draft_key), Cow::Borrowed(if allowed { "ok" } else { "no" }))
+                        })
+                        .collect()
                 }
             },
         })

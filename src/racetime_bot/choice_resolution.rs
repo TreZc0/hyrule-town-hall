@@ -46,10 +46,19 @@ pub(crate) async fn preferences_for_race(
     race: &Race,
 ) -> sqlx::Result<(usize, HashMap<String, ChoiceValue>)> {
     let teams = race.teams().map(|team| i64::from(team.id)).collect_vec();
+    preferences_for_teams(connection, race.series, &race.event, &teams).await
+}
+
+pub(crate) async fn preferences_for_teams(
+    connection: &mut sqlx::PgConnection,
+    series: Series,
+    event: &str,
+    teams: &[i64],
+) -> sqlx::Result<(usize, HashMap<String, ChoiceValue>)> {
     let answers = sqlx::query_scalar::<_, serde_json::Value>(
         "SELECT custom_choices FROM teams WHERE id = ANY($1)",
     )
-    .bind(&teams)
+    .bind(teams)
     .fetch_all(&mut *connection)
     .await?;
     let has_no_preference = answers
@@ -60,8 +69,8 @@ pub(crate) async fn preferences_for_race(
         sqlx::query_scalar::<_, Option<Json<event::enter::Flow>>>(
             "SELECT enter_flow FROM events WHERE series = $1 AND event = $2",
         )
-        .bind(race.series)
-        .bind(&*race.event)
+        .bind(series)
+        .bind(event)
         .fetch_optional(&mut *connection)
         .await?
         .flatten()

@@ -250,7 +250,7 @@ async fn pooled_standings_seed_new_and_reset_drafts_without_stored_ranks() {
     assert_eq!(state.high_seed, higher.id);
 
     // Formats that assign priority to the previous game's loser keep it on reset.
-    let loser_first = Draft::for_next_game(&mut tx, &Kind::S7, lower.id, higher.id)
+    let loser_first = Draft::for_next_game(&mut tx, &Kind::S7, &event, lower.id, higher.id)
         .await
         .unwrap();
     let reset = loser_first

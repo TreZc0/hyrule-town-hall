@@ -590,7 +590,7 @@ impl ImportDraftSeeding {
                 };
                 Ok(Draft {
                     bracket_seeded: true,
-                    ..Draft::for_next_game(transaction, kind, high.id, low.id).await?
+                    ..Draft::for_next_game(transaction, kind, event, high.id, low.id).await?
                 })
             }
         }

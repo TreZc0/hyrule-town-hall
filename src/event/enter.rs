@@ -1646,18 +1646,6 @@ pub(crate) struct EnterForm {
     restream_consent: bool,
     restream_consent_radio: Option<BoolRadio>,
     yes_no: Option<BoolRadio>,
-    all_dungeons_ok: Option<BoolRadio>,
-    flute_ok: Option<BoolRadio>,
-    hard_settings_ok: Option<BoolRadio>,
-    hover_ok: Option<BoolRadio>,
-    inverted_ok: Option<BoolRadio>,
-    keydrop_ok: Option<BoolRadio>,
-    lite_ok: Option<BoolRadio>,
-    mq_ok: Option<BoolRadio>,
-    mirror_scroll_ok: Option<BoolRadio>,
-    no_delay_ok: Option<BoolRadio>,
-    pb_ok: Option<BoolRadio>,
-    zw_ok: Option<BoolRadio>,
     #[field(default = String::new())]
     text_field: String,
     #[field(default = String::new())]
@@ -2213,68 +2201,7 @@ pub(crate) async fn post(
                         AND NOT EXISTS (SELECT 1 FROM team_members WHERE team = id AND status = 'unconfirmed')
                     "#, series as _, event, me.id as _).fetch_optional(&mut *transaction).await?;
 
-                    // Merge old-style boolean choices into custom_choices
                     let mut custom_choices = value.custom_choices.clone();
-                    if value.all_dungeons_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("all_dungeons"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.flute_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("flute"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.hard_settings_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("hard_settings"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.hover_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("hovering"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.inverted_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("inverted"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.keydrop_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("keydrop"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.lite_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("lite"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.mirror_scroll_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("mirror_scroll"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.mq_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("mq"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.no_delay_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("no_delay"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.pb_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("pseudoboots"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.zw_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("zw"))
-                            .or_insert(format!("yes"));
-                    }
 
                     let mut delay_notices = Vec::new();
                     let id = if let Some(existing_id) = existing_resigned_team {
@@ -2616,68 +2543,6 @@ pub(crate) async fn post(
                 };
                 if form.context.errors().next().is_none() {
                     let id = Id::<Teams>::new(&mut transaction).await?;
-                    // Merge old-style boolean choices into custom_choices
-                    let mut custom_choices = value.custom_choices.clone();
-                    if value.all_dungeons_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("all_dungeons"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.flute_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("flute"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.hard_settings_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("hard_settings"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.hover_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("hovering"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.inverted_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("inverted"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.keydrop_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("keydrop"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.lite_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("lite"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.mirror_scroll_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("mirror_scroll"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.mq_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("mq"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.no_delay_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("no_delay"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.pb_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("pseudoboots"))
-                            .or_insert(format!("yes"));
-                    }
-                    if value.zw_ok == Some(BoolRadio::Yes) {
-                        custom_choices
-                            .entry(format!("zw"))
-                            .or_insert(format!("yes"));
-                    }
                     sqlx::query!(
                     "INSERT INTO teams (id, series, event, name, restream_consent, text_field, text_field2, yes_no, mw_impl, custom_choices) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                         id as _,
@@ -2689,7 +2554,7 @@ pub(crate) async fn post(
                         value.text_field2,
                         value.yes_no == Some(BoolRadio::Yes),
                         value.mw_impl as _,
-                        sqlx::types::Json(&custom_choices) as _,
+                        sqlx::types::Json(&value.custom_choices) as _,
                     ).execute(&mut *transaction).await?;
                     sqlx::query!("INSERT INTO team_members (team, member, status, role) VALUES ($1, $2, 'created', $3)", id as _, me.id as _, Role::from(my_role.expect("validated")) as _).execute(&mut *transaction).await?;
                     sqlx::query!("INSERT INTO team_members (team, member, status, role) VALUES ($1, $2, 'unconfirmed', $3)", id as _, teammate.expect("validated") as _, match my_role.expect("validated") { pic::Role::Sheikah => Role::Gerudo, pic::Role::Gerudo => Role::Sheikah } as _).execute(&mut *transaction).await?;
@@ -2900,68 +2765,6 @@ pub(crate) async fn post(
                 if form.context.errors().next().is_none() {
                     return Ok(if value.step2 {
                         let id = Id::<Teams>::new(&mut transaction).await?;
-                        // Merge old-style boolean choices into custom_choices
-                        let mut custom_choices = value.custom_choices.clone();
-                        if value.all_dungeons_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("all_dungeons"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.flute_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("flute"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.hard_settings_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("hard_settings"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.hover_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("hovering"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.inverted_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("inverted"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.keydrop_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("keydrop"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.lite_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("lite"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.mirror_scroll_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("mirror_scroll"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.mq_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("mq"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.no_delay_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("no_delay"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.pb_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("pseudoboots"))
-                                .or_insert(format!("yes"));
-                        }
-                        if value.zw_ok == Some(BoolRadio::Yes) {
-                            custom_choices
-                                .entry(format!("zw"))
-                                .or_insert(format!("yes"));
-                        }
                         sqlx::query!(
                             "INSERT INTO teams (id, series, event, name, racetime_slug, restream_consent, text_field, text_field2, yes_no, mw_impl, custom_choices) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
                             id as _,
@@ -2974,7 +2777,7 @@ pub(crate) async fn post(
                             value.text_field2,
                             value.yes_no == Some(BoolRadio::Yes),
                             value.mw_impl as _,
-                        sqlx::types::Json(&custom_choices) as _,
+                        sqlx::types::Json(&value.custom_choices) as _,
                         ).execute(&mut *transaction).await?;
                         for ((user, role), startgg_id) in
                             users.into_iter().zip_eq(roles).zip_eq(startgg_ids)

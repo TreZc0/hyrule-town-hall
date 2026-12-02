@@ -1,0 +1,13 @@
+ALTER TABLE teams
+    DROP COLUMN all_dungeons_ok,
+    DROP COLUMN flute_ok,
+    DROP COLUMN hard_settings_ok,
+    DROP COLUMN hover_ok,
+    DROP COLUMN inverted_ok,
+    DROP COLUMN keydrop_ok,
+    DROP COLUMN lite_ok,
+    DROP COLUMN mirror_scroll_ok,
+    DROP COLUMN mq_ok,
+    DROP COLUMN no_delay_ok,
+    DROP COLUMN pb_ok,
+    DROP COLUMN zw_ok;

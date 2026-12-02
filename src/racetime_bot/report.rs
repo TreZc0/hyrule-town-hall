@@ -1222,7 +1222,7 @@ async fn report_external_and_init_draft<'a>(
                         .expect("series-draft race should have draft state")
                         .0
                 },
-                _ => Draft::for_next_game(&mut transaction, &draft_kind, loser.id, winner.id).await.to_racetime()?,
+                _ => Draft::for_next_game(&mut transaction, &draft_kind, event, loser.id, winner.id).await.to_racetime()?,
             };
             sqlx::query!("UPDATE races SET draft_state = $1 WHERE id = $2", sqlx::types::Json(&draft) as _, next_game.id as _).execute(&mut *transaction).await.to_racetime()?;
             if_chain! {
