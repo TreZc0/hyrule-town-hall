@@ -3005,6 +3005,7 @@ pub(crate) async fn apply_for_role(
 #[rocket::post("/event/<series>/<event>/volunteer-roles/forfeit", data = "<form>")]
 pub(crate) async fn forfeit_role(
     pool: &State<PgPool>,
+    discord_ctx: &State<RwFuture<DiscordCtx>>,
     me: User,
     series: Series,
     event: &str,
@@ -3019,41 +3020,48 @@ pub(crate) async fn forfeit_role(
     form.verify(&csrf);
 
     Ok(if let Some(ref value) = form.value {
-        // Find the role request for this user and role binding
-        let role_request = sqlx::query_as!(
-            RoleRequest,
+        let role_request = sqlx::query_as::<_, (Id<RoleRequests>, Option<i64>)>(
             r#"
-                SELECT
-                    rr.id AS "id: Id<RoleRequests>",
-                    rr.role_binding_id AS "role_binding_id: Id<RoleBindings>",
-                    rr.user_id AS "user_id: Id<Users>",
-                    rr.status AS "status: RoleRequestStatus",
-                    rr.notes,
-                    rr.created_at,
-                    rr.updated_at,
-                    rb.series AS "series?: Series",
-                    rb.event,
-                    rb.min_count,
-                    rb.max_count,
-                    rt.name AS "role_type_name",
-                    rb.language AS "language: Language"
+                SELECT rr.id::bigint, rb.discord_role_id
                 FROM role_requests rr
                 JOIN role_bindings rb ON rr.role_binding_id = rb.id
-                JOIN role_types rt ON rb.role_type_id = rt.id
-                WHERE rr.role_binding_id = $1 AND rr.user_id = $2 AND rr.status IN ('pending', 'approved')
+                WHERE rr.role_binding_id = $1 AND rr.user_id = $2
+                  AND rb.series = $3 AND rb.event = $4
+                  AND rr.status IN ('pending', 'approved')
                 ORDER BY rr.created_at DESC
                 LIMIT 1
+                FOR UPDATE OF rr
             "#,
-            value.role_binding_id as _,
-            me.id as _
         )
+        .bind(value.role_binding_id)
+        .bind(me.id)
+        .bind(series)
+        .bind(event)
         .fetch_optional(&mut *transaction)
         .await?;
 
-        if let Some(request) = role_request {
-            // Update the status to aborted
-            RoleRequest::update_status(&mut transaction, request.id, RoleRequestStatus::Aborted)
+        if let Some((request_id, discord_role_id)) = role_request {
+            RoleRequest::update_status(&mut transaction, request_id, RoleRequestStatus::Aborted)
                 .await?;
+
+            if let (Some(discord_user), Some(discord_guild), Some(discord_role_id)) = (
+                me.discord.as_ref(),
+                data.discord_guild,
+                discord_role_id.filter(|id| *id > 0),
+            ) {
+                let discord_ctx = discord_ctx.read().await;
+                if let Ok(member) = discord_guild.member(&*discord_ctx, discord_user.id).await
+                    && let Err(e) = member
+                        .remove_role(&*discord_ctx, RoleId::new(discord_role_id as u64))
+                        .await
+                {
+                    eprintln!(
+                        "Failed to remove event Discord role {} from user {} in guild {} on forfeit: {}",
+                        discord_role_id, discord_user.id, discord_guild, e
+                    );
+                }
+            }
+
             transaction.commit().await?;
             RedirectOrContent::Redirect(Redirect::to(uri!(volunteer_page_get(series, event, _))))
         } else {
