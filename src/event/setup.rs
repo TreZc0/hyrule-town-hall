@@ -135,6 +135,7 @@ fn seed_config_help() -> RawHtml<String> {
 
 pub(crate) mod guides;
 mod help;
+mod round_modes;
 
 async fn setup_form(
     mut transaction: Transaction<'_, Postgres>,
@@ -680,6 +681,7 @@ async fn setup_form(
                             }
                             label(class = "help") : " (JSON config for the seed gen type. Leave empty if not applicable.)";
                         });
+                        : form_field("round_modes", &mut errors, round_modes::editor(&ctx, event.round_modes.as_ref()));
                     }, errors.clone(), "Save Basic Info");
 
                     h3 : "Enter Flow Configuration";
@@ -778,6 +780,7 @@ async fn setup_form(
             : header;
             : content;
             script(src = static_url!("user-search.js")) {}
+            script(src = static_url!("round-modes.js")) {}
             script(src = static_url!("qualifier-score-config.js")) {}
             script(src = static_url!("setting-help.js")) {}
         },
@@ -877,6 +880,8 @@ pub(crate) struct SetupForm {
     is_live_event: bool,
     seed_gen_type: Option<String>,
     seed_config: Option<String>,
+    round_name: Vec<String>,
+    round_preset: Vec<String>,
     choice_resolution: Option<String>,
 }
 
@@ -1388,11 +1393,20 @@ pub(crate) async fn post(
                 qualifier_score_kind.as_deref(),
                 &mut form.context,
             );
-            if event_data.round_modes.is_some() && draft_kind.is_some()
-                && seed_config_json.as_ref().is_some_and(|c| c.get("baselines").is_some())
-            {
-                form.context.push_error(form::Error::validation("Remove round_modes to use a named-baseline draft.").with_name("draft_config"));
-            }
+            let round_modes = match round_modes::parse(
+                &value.round_name,
+                &value.round_preset,
+                event_data.round_modes.as_ref(),
+                seed_gen_type.as_deref(),
+                seed_config_json.as_ref(),
+                draft_kind.as_deref(),
+            ) {
+                Ok(modes) => modes,
+                Err(error) => {
+                    form.context.push_error(form::Error::validation(error).with_name("round_modes"));
+                    None
+                }
+            };
             for (field, result) in [
                 (
                     "seed_config",
@@ -1530,6 +1544,15 @@ pub(crate) async fn post(
                 value.startgg_rr_play_all,
                 value.startgg_bracket_draft_seeding,
             ).execute(&mut *transaction).await?;
+
+            if round_modes != event_data.round_modes {
+                sqlx::query("UPDATE events SET round_modes = $1 WHERE series = $2 AND event = $3")
+                    .bind(round_modes.map(sqlx::types::Json))
+                    .bind(event_data.series)
+                    .bind(&*event_data.event)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
 
             mirror_twwr_permalink(&mut transaction, event_data.series, &event_data.event).await?;
             save_score_config(
