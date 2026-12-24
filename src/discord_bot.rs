@@ -518,6 +518,81 @@ async fn schedule_event_start_error(
     }))
 }
 
+fn unscheduled_games_after<'a>(
+    current_game: i16,
+    games: impl IntoIterator<Item = (Option<i16>, &'a RaceSchedule)>,
+) -> Vec<i16> {
+    games
+        .into_iter()
+        .filter_map(|(game, schedule)| match schedule {
+            RaceSchedule::Unscheduled => game.filter(|&number| number > current_game),
+            RaceSchedule::Live { .. } | RaceSchedule::Async { .. } => None,
+        })
+        .sorted_unstable()
+        .dedup()
+        .collect()
+}
+
+fn schedule_game_prompt(
+    game: Option<i16>,
+    schedule: &RaceSchedule,
+    unscheduled_games: &[i16],
+    start: DateTime<Utc>,
+    note: Option<&str>,
+) -> Option<(String, CreateActionRow)> {
+    let game = game?;
+    let mut prompt = MessageBuilder::default();
+    if let Some(note) = note {
+        prompt.push(note);
+    }
+    match schedule {
+        RaceSchedule::Unscheduled => return None,
+        RaceSchedule::Live {
+            start: existing, ..
+        } => {
+            if unscheduled_games.is_empty() {
+                return None;
+            }
+            prompt.push(format!("Game {game} is already scheduled for "));
+            prompt.push_timestamp(
+                *existing,
+                serenity_utils::message::TimestampStyle::ShortDateTime,
+            );
+        }
+        RaceSchedule::Async { .. } => {
+            // Switching to live replaces all async starts, even if no other game is available.
+            prompt.push(format!("Game {game} is scheduled as an async"));
+        }
+    }
+    if unscheduled_games.is_empty() {
+        prompt.push(". Reschedule it as a live race for ");
+    } else {
+        prompt.push(". Which game should be scheduled for ");
+    }
+    prompt.push_timestamp(
+        start,
+        serenity_utils::message::TimestampStyle::ShortDateTime,
+    );
+    prompt.push("?");
+
+    let button =
+        |number| CreateButton::new(format!("schedule_game_{number}_{}", start.timestamp()));
+    let mut buttons = vec![
+        button(game)
+            .label(format!("Reschedule Game {game}"))
+            .style(ButtonStyle::Secondary),
+    ];
+    // Discord allows five buttons per row, including the reschedule button.
+    for &number in unscheduled_games.iter().take(4) {
+        buttons.push(
+            button(number)
+                .label(format!("Schedule Game {number}"))
+                .style(ButtonStyle::Primary),
+        );
+    }
+    Some((prompt.build(), CreateActionRow::Buttons(buttons)))
+}
+
 async fn apply_live_schedule(
     ctx: &DiscordCtx,
     interaction: &impl GenericInteraction,
@@ -1282,7 +1357,7 @@ async fn check_scheduling_thread_permissions<'a>(
     skip_room_check: bool,
     race_filter: SchedulingRaceFilter,
 ) -> Result<
-    Option<(Transaction<'a, Postgres>, Race, Option<Team>)>,
+    Option<(Transaction<'a, Postgres>, Race, Option<Team>, Vec<i16>)>,
     Box<dyn std::error::Error + Send + Sync>,
 > {
     let (mut transaction, http_client) = {
@@ -1335,8 +1410,14 @@ async fn check_scheduling_thread_permissions<'a>(
         }
         applicable_races = unplayed_races;
     }
+    let mut unscheduled_games = Vec::new();
     if let Some(Some(min_game)) = applicable_races.iter().map(|race| race.game).min() {
         // None < Some(_) so this code only runs if all applicable races are best-of-N
+        // Keep the other choices for /schedule before narrowing the list to the next game.
+        unscheduled_games = unscheduled_games_after(
+            min_game,
+            applicable_races.iter().map(|race| (race.game, &race.schedule)),
+        );
         applicable_races.retain(|race| race.game == Some(min_game));
     }
     Ok(match applicable_races.into_iter().at_most_one() {
@@ -1471,7 +1552,7 @@ async fn check_scheduling_thread_permissions<'a>(
                     return Ok(None);
                 }
             }
-            Some((transaction, race, team))
+            Some((transaction, race, team, unscheduled_games))
         }
         Err(_) => {
             if already_deferred {
@@ -1533,7 +1614,7 @@ async fn check_draft_permissions<'a>(
     )>,
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    let Some((mut transaction, race, team)) = check_scheduling_thread_permissions(
+    let Some((mut transaction, race, team, _)) = check_scheduling_thread_permissions(
         ctx,
         interaction,
         None,
@@ -2030,6 +2111,60 @@ async fn draft_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_picker_only_offers_distinct_unscheduled_games_after_the_current_game() {
+        let mut partial_async = RaceSchedule::Unscheduled;
+        partial_async.set_async_start1(Utc::now());
+        let mut live = RaceSchedule::Unscheduled;
+        live.set_live_start(Utc::now());
+        let unscheduled = RaceSchedule::Unscheduled;
+
+        let choices = unscheduled_games_after(
+            1,
+            [
+                (Some(1), &partial_async),
+                (Some(5), &unscheduled),
+                (Some(2), &unscheduled),
+                (Some(3), &partial_async),
+                (Some(4), &live),
+                (Some(2), &unscheduled),
+                (Some(1), &unscheduled),
+            ],
+        );
+        let start = Utc::now();
+        let (_, row) =
+            schedule_game_prompt(Some(1), &partial_async, &choices, start, None).unwrap();
+        let row = serde_json::to_value(row).unwrap();
+        let ids = row["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|button| button["custom_id"].as_str().unwrap())
+            .collect_vec();
+        assert_eq!(
+            ids,
+            [1, 2, 5].map(|game| format!("schedule_game_{game}_{}", start.timestamp()))
+        );
+    }
+
+    #[test]
+    fn schedule_picker_confirms_async_conversion_without_other_games() {
+        let start = Utc::now();
+        let mut schedule = RaceSchedule::Unscheduled;
+        assert!(schedule_game_prompt(Some(1), &schedule, &[], start, None).is_none());
+        schedule.set_live_start(start);
+        assert!(schedule_game_prompt(Some(1), &schedule, &[], start, None).is_none());
+        schedule.set_async_start2(start);
+        let (_, row) = schedule_game_prompt(Some(1), &schedule, &[], start, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(row).unwrap()["components"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn canceled_async_thread_name_adds_suffix() {
@@ -2779,7 +2914,7 @@ pub(crate) fn configure_builder(
                         } else if Some(interaction.data.id) == command_ids.no {
                             draft_action(ctx, interaction, draft::Action::BooleanChoice(false), None, false).await?;
                         } else if interaction.data.id == command_ids.post_status {
-                            if let Some((mut transaction, race, team)) = check_scheduling_thread_permissions(ctx, interaction, None, true, None, false, false, SchedulingRaceFilter::Upcoming).await? {
+                            if let Some((mut transaction, race, team, _)) = check_scheduling_thread_permissions(ctx, interaction, None, true, None, false, false, SchedulingRaceFilter::Upcoming).await? {
                                 let event = race.event(&mut transaction).await?;
                                 if event.organizers(&mut transaction).await?.into_iter().any(|organizer| organizer.discord.is_some_and(|discord| discord.id == interaction.user.id)) {
                                     if let Some(draft_kind) = event.draft_kind() {
@@ -3306,7 +3441,7 @@ pub(crate) fn configure_builder(
                                 .ephemeral(false)
                             )).await?;
 
-                            if let Some((mut transaction, race, team)) = check_scheduling_thread_permissions(ctx, interaction, game, false, None, true, false, SchedulingRaceFilter::Upcoming).await? {
+                            if let Some((mut transaction, race, team, unscheduled_game_nums)) = check_scheduling_thread_permissions(ctx, interaction, game, false, None, true, false, SchedulingRaceFilter::Upcoming).await? {
                                 let event = race.event(&mut transaction).await?;
                                 let is_organizer = event.organizers(&mut transaction).await?.into_iter().any(|organizer| organizer.discord.is_some_and(|discord| discord.id == interaction.user.id));
                                 let was_scheduled = !matches!(race.schedule, RaceSchedule::Unscheduled);
@@ -3385,57 +3520,16 @@ pub(crate) fn configure_builder(
                                                 .content(error)
                                             ).await?;
                                             transaction.rollback().await?;
+                                        } else if game.is_none() && let Some((prompt, row)) = schedule_game_prompt(
+                                            race.game, &race.schedule, &unscheduled_game_nums, start, nl_note.as_deref(),
+                                        ) {
+                                            interaction.edit_response(ctx, EditInteractionResponse::new()
+                                                .content(prompt)
+                                                .components(vec![row])
+                                            ).await?;
+                                            transaction.rollback().await?;
                                         } else {
-                                            // Check for BO3/5 schedule ambiguity: no game param specified but
-                                            // the next game is already scheduled (not just unscheduled)
-                                            if game.is_none() && was_scheduled && race.game.is_some() {
-                                                let unscheduled_game_nums = sqlx::query_scalar!(
-                                                    r#"SELECT game AS "game!" FROM races WHERE NOT ignored AND scheduling_thread = $1 AND start IS NULL AND game IS NOT NULL ORDER BY game"#,
-                                                    PgSnowflake(interaction.channel_id()) as _
-                                                ).fetch_all(&mut *transaction).await?;
-                                                if !unscheduled_game_nums.is_empty() {
-                                                    let game_num = race.game.unwrap();
-                                                    let existing_start = match race.schedule {
-                                                        RaceSchedule::Live { start: existing, .. } => Some(existing),
-                                                        _ => None,
-                                                    };
-                                                    let mut prompt = MessageBuilder::default();
-                                                    if let Some(ref note) = nl_note {
-                                                        prompt.push(note);
-                                                    }
-                                                    prompt.push(format!("Game {} is already scheduled", game_num));
-                                                    if let Some(existing) = existing_start {
-                                                        prompt.push(" for ");
-                                                        prompt.push_timestamp(existing, serenity_utils::message::TimestampStyle::ShortDateTime);
-                                                    }
-                                                    prompt.push(". Which game should be scheduled for ");
-                                                    prompt.push_timestamp(start, serenity_utils::message::TimestampStyle::ShortDateTime);
-                                                    prompt.push("?");
-                                                    let mut buttons = vec![
-                                                        CreateButton::new(format!("schedule_game_{}_{}", game_num, start.timestamp()))
-                                                            .label(format!("Reschedule Game {}", game_num))
-                                                            .style(ButtonStyle::Secondary),
-                                                    ];
-                                                    for g in unscheduled_game_nums {
-                                                        buttons.push(
-                                                            CreateButton::new(format!("schedule_game_{}_{}", g, start.timestamp()))
-                                                                .label(format!("Schedule Game {}", g))
-                                                                .style(ButtonStyle::Primary),
-                                                        );
-                                                    }
-                                                    buttons.truncate(5); // Discord limit per action row
-                                                    let row = CreateActionRow::Buttons(buttons);
-                                                    interaction.edit_response(ctx, EditInteractionResponse::new()
-                                                        .content(prompt.build())
-                                                        .components(vec![row])
-                                                    ).await?;
-                                                    transaction.rollback().await?;
-                                                } else {
-                                                    apply_live_schedule(ctx, interaction, transaction, race, event, was_scheduled, start, nl_note).await?;
-                                                }
-                                            } else {
-                                                apply_live_schedule(ctx, interaction, transaction, race, event, was_scheduled, start, nl_note).await?;
-                                            }
+                                            apply_live_schedule(ctx, interaction, transaction, race, event, was_scheduled, start, nl_note).await?;
                                         }
                                     } else {
                                             interaction.edit_response(ctx, EditInteractionResponse::new()
@@ -3472,7 +3566,7 @@ pub(crate) fn configure_builder(
                                 CommandDataOptionValue::Integer(game) => i16::try_from(game).expect("game number out of range"),
                                 _ => panic!("unexpected slash command option type"),
                             });
-                            if let Some((mut transaction, mut race, team)) = check_scheduling_thread_permissions(ctx, interaction, game, true, None, true, false, SchedulingRaceFilter::UnplayedAsyncPart).await? {
+                            if let Some((mut transaction, mut race, team, _)) = check_scheduling_thread_permissions(ctx, interaction, game, true, None, true, false, SchedulingRaceFilter::UnplayedAsyncPart).await? {
                                 let event = race.event(&mut transaction).await?;
                                 let is_organizer = event.organizers(&mut transaction).await?.into_iter().any(|organizer| organizer.discord.is_some_and(|discord| discord.id == interaction.user.id));
                                 let was_scheduled = !matches!(race.schedule, RaceSchedule::Unscheduled);
@@ -3981,7 +4075,7 @@ pub(crate) fn configure_builder(
                             interaction.create_response(ctx, CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new()
                                 .ephemeral(false)
                             )).await?;
-                            if let Some((mut transaction, race, team)) = check_scheduling_thread_permissions(ctx, interaction, game, true, None, true, false, SchedulingRaceFilter::UnplayedAsyncPart).await? {
+                            if let Some((mut transaction, race, team, _)) = check_scheduling_thread_permissions(ctx, interaction, game, true, None, true, false, SchedulingRaceFilter::UnplayedAsyncPart).await? {
                                 let event = race.event(&mut transaction).await?;
                                 let is_organizer = event.organizers(&mut transaction).await?.into_iter().any(|organizer| organizer.discord.is_some_and(|discord| discord.id == interaction.user.id));
                                 if speedgaming_export::LEGACY_IMPORT_ENABLED && event.speedgaming_slug.is_some() {
@@ -4210,7 +4304,7 @@ pub(crate) fn configure_builder(
                         } else if Some(interaction.data.id) == command_ids.skip {
                             draft_action(ctx, interaction, draft::Action::Skip, None, false).await?;
                         } else if interaction.data.id == command_ids.status {
-                            if let Some((mut transaction, race, team)) = check_scheduling_thread_permissions(ctx, interaction, None, true, None, false, true, SchedulingRaceFilter::Upcoming).await? {
+                            if let Some((mut transaction, race, team, _)) = check_scheduling_thread_permissions(ctx, interaction, None, true, None, false, true, SchedulingRaceFilter::Upcoming).await? {
                                 let event = race.event(&mut transaction).await?;
                                 if let Some(draft_kind) = event.draft_kind() {
                                     if let Some(ref draft) = race.draft {
@@ -4482,7 +4576,7 @@ pub(crate) fn configure_builder(
                     } else if custom_id == "draft_start" || custom_id == "draft_resume" {
                         let is_resume = custom_id == "draft_resume";
                         defer_interaction(ctx, interaction, false).await?;
-                        let Some((mut transaction, race, team)) = check_scheduling_thread_permissions(ctx, interaction, None, false, None, true, is_resume, SchedulingRaceFilter::Upcoming).await? else { return Ok(()) };
+                        let Some((mut transaction, race, team, _)) = check_scheduling_thread_permissions(ctx, interaction, None, false, None, true, is_resume, SchedulingRaceFilter::Upcoming).await? else { return Ok(()) };
                         if team.is_none() {
                             draft_response(ctx, interaction, "Sorry, only participants in this race can start or resume the draft.", true).await?;
                             transaction.rollback().await?;
@@ -5193,7 +5287,7 @@ pub(crate) fn configure_builder(
                                 .components(vec![])
                         )).await?;
 
-                        if let Some((mut transaction, race, team)) = check_scheduling_thread_permissions(ctx, interaction, Some(game_num), false, None, true, false, SchedulingRaceFilter::Upcoming).await? {
+                        if let Some((mut transaction, race, team, _)) = check_scheduling_thread_permissions(ctx, interaction, Some(game_num), false, None, true, false, SchedulingRaceFilter::Upcoming).await? {
                             let event = race.event(&mut transaction).await?;
                             let is_organizer = event.organizers(&mut transaction).await?.into_iter().any(|organizer| organizer.discord.is_some_and(|discord| discord.id == interaction.user.id));
                             let was_scheduled = !matches!(race.schedule, RaceSchedule::Unscheduled);
