@@ -28,6 +28,7 @@
   "secretKey": "your-secret-key",
   "avianartApiKey": null,
   "mmrApiKey": null,
+  "twwrApiKey": null,
   "speedgaming": {
     "username": "your-speedgaming-username",
     "password": "your-speedgaming-password"

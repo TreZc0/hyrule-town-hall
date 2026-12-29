@@ -2055,7 +2055,8 @@ pub(crate) async fn handle_ready_qualifier(
         }
     }
 
-    if let Some(password) = &seed.seed_password {
+    // Website seeds already list their password with the other seed details.
+    if let Some(password) = seed.seed_password.as_ref().filter(|_| seed.seed_data.as_ref().is_none_or(|data| data.get("password").is_none())) {
         seed_msg.push(format!("\nPassword: {}\n", password));
     }
 
@@ -2124,7 +2125,7 @@ fn append_seed_details(message: &mut MessageBuilder, seed_data: &serde_json::Val
     match seed::Files::from_seed_data(seed_data).ok_or(Error::NoSeedAvailable)? {
         seed::Files::MmrWeb { id, hash, seed_page_secret } => {
             let secret = if async_qualifier { seed_page_secret.as_deref() } else { None };
-            let url = crate::mmr_web::seed_url(&id, secret);
+            let url = crate::zsr_web::MMR.seed_url(&id, secret);
             message.push(format!("Seed URL: {url}\nSeed Hash: {}\n", crate::discord_bot::mmr_hash::format(&hash)));
         }
         seed::Files::AlttprDoorRando { uuid, is_owr } => {
@@ -2144,7 +2145,18 @@ fn append_seed_details(message: &mut MessageBuilder, seed_data: &serde_json::Val
                 message.push(format!("Seed Hash: {}\n", hash.join(", ")));
             }
         }
-        seed::Files::OotrWeb { id, .. } => {
+        seed::Files::OotrWeb { id, hash } => {
+            message.push(format!("Seed URL: {}\nSeed Hash: {}\n", crate::zsr_web::OOTR.seed_url(&id, None), hash.join(", ")));
+            if let Some(password) = seed::Data::from_seed_data_only(Some(seed_data.clone()), None, false).password {
+                message.push(format!("Password: {}\n", racetime_bot::format_password(password)));
+            }
+        }
+        seed::Files::TwwrWeb { id, hash, seed_page_secret } => {
+            let secret = if async_qualifier { seed_page_secret.as_deref() } else { None };
+            let url = crate::zsr_web::TWWR.seed_url(&id, secret);
+            message.push(format!("Seed URL: {url}\nSeed Hash: {hash}\n"));
+        }
+        seed::Files::OotrLegacy { id, .. } => {
             message.push(format!(
                 "Seed URL: https://ootrandomizer.com/seed/get?id={id}\n"
             ));

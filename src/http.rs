@@ -957,7 +957,7 @@ pub(crate) async fn rocket(
     config: Config,
     port: u16,
     seed_metadata: Arc<RwLock<HashMap<String, SeedMetadata>>>,
-    ootr_api_client: Arc<ootr_web::ApiClient>,
+    ootr_api_client: Arc<ootr_legacy::ApiClient>,
 ) -> Result<Rocket<rocket::Build>, crate::Error> {
     Ok(rocket::custom(
         rocket::Config::figment()
@@ -1326,7 +1326,7 @@ mod tests {
         let client = reqwest::Client::new();
         let discord = RwFuture::new(std::future::pending::<DiscordCtx>());
         let metadata = Arc::default();
-        let ootr = Arc::new(ootr_web::ApiClient::new(
+        let ootr = Arc::new(ootr_legacy::ApiClient::new(
             client.clone(),
             config.ootr_api_key.clone(),
             config.ootr_api_key_encryption.clone(),
@@ -1344,6 +1344,8 @@ mod tests {
             discord.clone(),
             Arc::default(),
             Arc::clone(&metadata),
+            None,
+            None,
             None,
             None,
         )

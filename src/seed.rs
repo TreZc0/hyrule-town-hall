@@ -42,6 +42,15 @@ pub(crate) enum Files {
         hash: Vec<String>,
         seed_page_secret: Option<String>,
     },
+    OotrWeb {
+        id: String,
+        hash: Vec<String>,
+    },
+    TwwrWeb {
+        id: String,
+        hash: String,
+        seed_page_secret: Option<String>,
+    },
     AlttprDoorRando {
         uuid: Uuid,
         is_owr: bool,
@@ -50,7 +59,7 @@ pub(crate) enum Files {
         file_stem: Cow<'static, str>,
         locked_spoiler_log_path: Option<String>,
     },
-    OotrWeb {
+    OotrLegacy {
         id: i64,
         gen_time: DateTime<Utc>,
         file_stem: Cow<'static, str>,
@@ -87,6 +96,14 @@ impl Files {
                 }
                 data
             }
+            Self::OotrWeb { id, hash } => json!({"type":"ootr_web", "id":id, "hash":hash}),
+            Self::TwwrWeb { id, hash, seed_page_secret } => {
+                let mut data = json!({"type":"twwr_web", "id":id, "hash":hash});
+                if let Some(secret) = seed_page_secret {
+                    data["seed_page_secret"] = json!(secret);
+                }
+                data
+            }
             Self::AlttprDoorRando { uuid, is_owr } => serde_json::json!({
                 "type": if *is_owr { "alttpr_owr" } else { "alttpr_dr" },
                 "uuid": uuid.to_string(),
@@ -103,12 +120,12 @@ impl Files {
                 }
                 obj
             }
-            Self::OotrWeb {
+            Self::OotrLegacy {
                 id,
                 gen_time,
                 file_stem,
             } => serde_json::json!({
-                "type": "ootr_web",
+                "type": "ootr_legacy",
                 "id": id,
                 "gen_time": gen_time.to_rfc3339(),
                 "file_stem": file_stem.as_ref(),
@@ -155,18 +172,22 @@ impl Files {
             "mmr" => {
                 let id = value.get("id")?.as_str()?.to_owned();
                 let hash: Vec<String> = serde_json::from_value(value.get("hash")?.clone()).ok()?;
-                if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) || hash.is_empty() || hash.iter().any(|s| s.trim().is_empty()) { return None; }
-                let seed_page_secret = match value.get("seed_page_secret") {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(secret) => {
-                        let secret = secret.as_str()?;
-                        if secret.len() != 9 || !secret.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
-                            return None;
-                        }
-                        Some(secret.to_owned())
-                    }
-                };
+                if !crate::zsr_web::is_valid_seed_id(&id) || hash.is_empty() || hash.iter().any(|s| s.trim().is_empty()) { return None; }
+                let seed_page_secret = crate::zsr_web::seed_page_secret(value)?;
                 Some(Self::MmrWeb { id, hash, seed_page_secret })
+            },
+            "ootr_web" => {
+                let id = value.get("id")?.as_str()?.to_owned();
+                let hash: Vec<String> = serde_json::from_value(value.get("hash")?.clone()).ok()?;
+                if !crate::zsr_web::is_valid_seed_id(&id) || hash.len() != 5 { return None; }
+                Some(Self::OotrWeb { id, hash })
+            },
+            "twwr_web" => {
+                let id = value.get("id")?.as_str()?.to_owned();
+                let hash = value.get("hash")?.as_str()?.to_owned();
+                if !crate::zsr_web::is_valid_seed_id(&id) || hash.trim().is_empty() { return None; }
+                let seed_page_secret = crate::zsr_web::seed_page_secret(value)?;
+                Some(Self::TwwrWeb { id, hash, seed_page_secret })
             },
             "alttpr_dr" => {
                 let uuid = value
@@ -203,14 +224,14 @@ impl Files {
                 };
                 Some(Self::AvianartSeed { hash, seed_hash })
             }
-            "ootr_web" => {
+            "ootr_legacy" => {
                 let id = value.get("id").and_then(|v| v.as_i64())?;
                 let gen_time: DateTime<Utc> = value
                     .get("gen_time")
                     .and_then(|v| v.as_str())
                     .and_then(|s| s.parse().ok())?;
                 let file_stem = value.get("file_stem").and_then(|v| v.as_str())?.to_owned();
-                Some(Self::OotrWeb {
+                Some(Self::OotrLegacy {
                     id,
                     gen_time,
                     file_stem: Cow::Owned(file_stem),
@@ -335,7 +356,10 @@ impl Data {
         };
         Self {
             file_hash,
-            password: password.map(|pw| {
+            // Website seeds with an in-game password carry it in `seed_data`.
+            password: password
+                .or_else(|| seed_data.as_ref()?.get("password")?.as_str())
+                .map(|pw| {
                 pw.chars()
                     .map(|note| OcarinaNote::try_from(note)
                         .expect("invalid ocarina note in password, should be prevented by SQL constraint"))
@@ -371,9 +395,9 @@ impl Data {
     ) -> Self {
         let seed_data = match (file_stem, locked_spoiler_log_path, web_id, web_gen_time, tfb_uuid, xkeys_uuid, seed_data) {
             (_, _, _, _, Some(uuid), None, None) => Some(Files::TriforceBlitz { is_dev: is_tfb_dev, uuid }.to_seed_data_base()),
-            (Some(file_stem), _, Some(id), Some(gen_time), None, None, None) => Some(Files::OotrWeb { id, gen_time, file_stem: Cow::Owned(file_stem) }.to_seed_data_base()),
+            (Some(file_stem), _, Some(id), Some(gen_time), None, None, None) => Some(Files::OotrLegacy { id, gen_time, file_stem: Cow::Owned(file_stem) }.to_seed_data_base()),
             (Some(file_stem), locked_spoiler_log_path, Some(id), None, None, None, None) => Some(if let Some(first_start) = [start, async_start1, async_start2, async_start3].into_iter().filter_map(identity).min() {
-                Files::OotrWeb { id, gen_time: first_start - TimeDelta::days(1), file_stem: Cow::Owned(file_stem) }.to_seed_data_base()
+                Files::OotrLegacy { id, gen_time: first_start - TimeDelta::days(1), file_stem: Cow::Owned(file_stem) }.to_seed_data_base()
             } else {
                 Files::MidosHouse { file_stem: Cow::Owned(file_stem), locked_spoiler_log_path }.to_seed_data_base()
             }),
@@ -423,9 +447,9 @@ impl Data {
 
         if_chain! {
             if self.file_hash.is_none() || self.password.is_none() || match self.files() {
-                Some(Files::MmrWeb { .. } | Files::AlttprDoorRando { .. }) => false,
+                Some(Files::MmrWeb { .. } | Files::OotrWeb { .. } | Files::TwwrWeb { .. } | Files::AlttprDoorRando { .. }) => false,
                 Some(Files::MidosHouse { .. }) => true,
-                Some(Files::OotrWeb { gen_time, .. }) => gen_time <= now - WEB_TIMEOUT,
+                Some(Files::OotrLegacy { gen_time, .. }) => gen_time <= now - WEB_TIMEOUT,
                 Some(Files::TriforceBlitz { .. }) => false,
                 Some(Files::TfbSotd { .. }) => false,
                 Some(Files::TwwrPermalink { .. }) => false,
@@ -434,7 +458,7 @@ impl Data {
             };
             if let Some((spoiler_path, spoiler_file_name)) = match self.files() {
                 Some(Files::MidosHouse { locked_spoiler_log_path: Some(ref spoiler_path), .. }) if fs::exists(spoiler_path).await? => Some((PathBuf::from(spoiler_path), None)),
-                Some(Files::MidosHouse { ref file_stem, .. } | Files::OotrWeb { ref file_stem, .. }) => {
+                Some(Files::MidosHouse { ref file_stem, .. } | Files::OotrLegacy { ref file_stem, .. }) => {
                     let spoiler_file_name = format!("{file_stem}_Spoiler.json");
                     Some((Path::new(DIR).join(&spoiler_file_name).to_owned(), Some(spoiler_file_name)))
                 }
@@ -577,13 +601,22 @@ pub(crate) async fn table_cell(
     //TODO show seed password when appropriate
     let extra = seed.extra(now).await?;
     let file_hash = match seed.files() {
-        Some(Files::MmrWeb { hash, .. }) => Some(hash),
+        Some(Files::MmrWeb { hash, .. } | Files::OotrWeb { hash, .. }) => Some(hash),
         _ => extra.file_hash.map(Vec::from),
     };
     let mut seed_links = match seed.files() {
         Some(Files::MmrWeb { id, seed_page_secret, .. }) => Some(html! {
             @let secret = if matches!(links, TableLinks::CompletedQualifier { .. }) { seed_page_secret.as_deref() } else { None };
-            a(href = crate::mmr_web::seed_url(&id, secret), target = "_blank") : "View Seed";
+            a(href = crate::zsr_web::MMR.seed_url(&id, secret), target = "_blank") : "View Seed";
+        }),
+        Some(Files::OotrWeb { id, .. }) => Some(html! {
+            a(href = crate::zsr_web::OOTR.seed_url(&id, None), target = "_blank") : "View Seed";
+        }),
+        Some(Files::TwwrWeb { id, hash, seed_page_secret }) => Some(html! {
+            @let secret = if matches!(links, TableLinks::CompletedQualifier { .. }) { seed_page_secret.as_deref() } else { None };
+            a(href = crate::zsr_web::TWWR.seed_url(&id, secret), target = "_blank") : "View Seed";
+            : " • Seed Hash: ";
+            : hash;
         }),
         Some(Files::AlttprDoorRando { uuid, is_owr }) => {
             let prefix = if is_owr { "OR_" } else { "DR_" };
@@ -596,10 +629,10 @@ pub(crate) async fn table_cell(
                 a(href = patcher_url.to_string(), target = "_blank") : "View";
             })
         }
-        Some(Files::OotrWeb { id, gen_time, .. }) if gen_time > now - WEB_TIMEOUT => Some(html! {
+        Some(Files::OotrLegacy { id, gen_time, .. }) if gen_time > now - WEB_TIMEOUT => Some(html! {
             a(href = format!("https://ootrandomizer.com/seed/get?id={id}"), target = "_blank") : "View";
         }),
-        Some(Files::OotrWeb { ref file_stem, .. } | Files::MidosHouse { ref file_stem, .. }) => {
+        Some(Files::OotrLegacy { ref file_stem, .. } | Files::MidosHouse { ref file_stem, .. }) => {
             Some(html! {
                 a(href = format!("/seed/{file_stem}.{}", if let Some(world_count) = extra.world_count {
                     if world_count.get() > 1 { "zpfz" } else { "zpf" }

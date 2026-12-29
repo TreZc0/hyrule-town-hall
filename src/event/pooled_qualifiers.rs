@@ -13,12 +13,14 @@ mod provisional_tests;
 pub(crate) fn physical_seed_identity(data: &serde_json::Value) -> Option<String> {
     match seed::Files::from_seed_data(data)? {
         seed::Files::MmrWeb { id, .. } => Some(format!("mmr:{id}")),
+        seed::Files::OotrWeb { id, .. } => Some(format!("ootr_web:{id}")),
+        seed::Files::TwwrWeb { id, .. } => Some(format!("twwr_web:{id}")),
         seed::Files::AlttprDoorRando { uuid, is_owr } => Some(format!(
             "{}:{uuid}",
             if is_owr { "alttpr_owr" } else { "alttpr_dr" }
         )),
         seed::Files::AvianartSeed { hash, .. } => Some(format!("alttpr_avianart:{hash}")),
-        seed::Files::OotrWeb { id, .. } => Some(format!("ootr_web:{id}")),
+        seed::Files::OotrLegacy { id, .. } => Some(format!("ootr_legacy:{id}")),
         seed::Files::TriforceBlitz { uuid, is_dev } => Some(format!(
             "ootr_tfb:{}:{uuid}",
             if is_dev { "dev" } else { "prod" }

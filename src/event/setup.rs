@@ -55,7 +55,7 @@ fn apply_choice_resolution(
     ) else {
         return;
     };
-    if matches!(seed_gen_type, Some("owr" | "owr_tourney" | "mmr"))
+    if matches!(seed_gen_type, Some("owr" | "owr_tourney" | "ootr" | "mmr" | "twwr_web"))
         || matches!(seed_gen_type, Some("alttpr_dr" | "alttpr_dr_latest"))
             && config.get("source").and_then(serde_json::Value::as_str) == Some("mutual_choices")
     {
@@ -117,6 +117,16 @@ fn seed_config_help() -> RawHtml<String> {
                 })),
                 ("MMR — pinned version, settings and optional choices", "Select mmr. Paste the full flat settings map exported by MMR and a version available on the selected branch. The optional example choice defines a race rule; add settings inside a choice to patch exported MMR keys. Match choice keys to Enter Flow questions. All competition seeds are encrypted; practice seeds are not. The application always generates a locked spoiler log.", json!({
                     "branch": "master", "version": "2.0.0-0", "settings": {"GameplaySettings.DrawHash": true, "OutputSettings.GenerateSpoilerLog": true},
+                    "choice_resolution": "seed_rolling",
+                    "choices": {"stream_delay": {"label": "Stream delay", "value_labels": {"always": "Use stream delay", "never": "No stream delay required"}}}
+                })),
+                ("OoTR Web — pinned version, settings and optional choices", "Select OoTR Web. Paste the settings map for ootrandomizer.com and a version available on the selected branch. Choices work as for MMR. All seeds have locked spoilers; competition seeds on master are encrypted. Set password_lock to true for an in-game password. Multiworld and drafts need the legacy generator.", json!({
+                    "branch": "master", "version": "8.1.0", "settings": {"bridge": "medallions", "password_lock": false},
+                    "choice_resolution": "seed_rolling",
+                    "choices": {"stream_delay": {"label": "Stream delay", "value_labels": {"always": "Use stream delay", "never": "No stream delay required"}}}
+                })),
+                ("TWWR Web — pinned version, settings and optional choices", "Select twwr_web. Paste the settings map for twwrandomizer.com and a version available on the selected branch. Choices work as for MMR. All seeds have locked spoilers; seeds are not encrypted. Async qualifier seeds request a seed page password.", json!({
+                    "branch": "master", "version": "1.10.0", "settings": {"keylunacy": false},
                     "choice_resolution": "seed_rolling",
                     "choices": {"stream_delay": {"label": "Stream delay", "value_labels": {"always": "Use stream delay", "never": "No stream delay required"}}}
                 })),
@@ -650,11 +660,13 @@ async fn setup_form(
                                     ("alttpr_avianart", "ALTTPR Avianart"),
                                     ("owr", "ALTTPR OWR (regular build)"),
                                     ("owr_tourney", "ALTTPR OWR (tournament build)"),
-                                    ("ootr", "OoTR"),
+                                    ("ootr", "OoTR Web"),
+                                    ("ootr_legacy", "OoTR (legacy)"),
                                     ("ootr_tfb", "OoTR Triforce Blitz"),
                                     ("ootr_rsl", "OoTR RSL"),
                                     ("twwr", "The Wind Waker Randomizer"),
                                     ("mmr", "MMR"),
+                                    ("twwr_web", "TWWR Web (twwrandomizer.com)"),
                                 ] {
                                     option(value = val, selected? = ctx.field_value("seed_gen_type").map_or(seed_gen_type_str.as_deref() == Some(val), |v| v == *val)) : *label;
                                 }
@@ -2393,12 +2405,13 @@ fn create_form_content(
                                     ("alttpr_avianart", "ALTTPR Avianart"),
                                     ("owr", "ALTTPR OWR (regular build)"),
                                     ("owr_tourney", "ALTTPR OWR (tournament build)"),
-                                    ("ootr", "OoTR"),
-                                    ("ootr_web", "OoTR Web"),
+                                    ("ootr", "OoTR Web"),
+                                    ("ootr_legacy", "OoTR (legacy)"),
                                     ("ootr_tfb", "OoTR Triforce Blitz"),
                                     ("ootr_rsl", "OoTR RSL"),
                                     ("twwr", "The Wind Waker Randomizer"),
                                     ("mmr", "MMR"),
+                                    ("twwr_web", "TWWR Web (twwrandomizer.com)"),
                                 ] {
                                     option(value = val, selected? = field_value("seed_gen_type").map_or(false, |v| v == *val)) : *label;
                                 }
@@ -3285,7 +3298,7 @@ mod tests {
                 event::configuration::validate_seed(Some(kind), Some(&config)).unwrap();
             }
         }
-        for kind in [None, Some("twwr"), Some("ootr"), Some("alttpr_avianart"), Some("alttpr_dr"), Some("alttpr_dr_latest")] {
+        for kind in [None, Some("twwr"), Some("ootr_legacy"), Some("alttpr_avianart"), Some("alttpr_dr"), Some("alttpr_dr_latest")] {
             for original in [json!({}), json!({"source": "boothisman"}), json!({"source": "mystery_pool"})] {
                 let mut config = original.clone();
                 apply_choice_resolution(kind, Some(&mut config), Some("race_creation"));

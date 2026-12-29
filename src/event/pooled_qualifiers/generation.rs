@@ -6,7 +6,7 @@ use racetime_bot::{
 
 pub(crate) fn supported(kind: &SeedGenType) -> bool {
     match kind {
-        SeedGenType::Mmr { .. } => true,
+        SeedGenType::Mmr { .. } | SeedGenType::OotrWeb { .. } | SeedGenType::TwwrWeb { .. } => true,
         SeedGenType::Owr { config, .. }
         | SeedGenType::AlttprDoorRando {
             source: AlttprDrSource::MutualChoices { config },
@@ -34,15 +34,15 @@ pub(crate) fn roll(
     if !supported(kind) {
         return Err(Error::ModeUnavailable);
     }
+    let purpose = if async_qualifier {
+        crate::zsr_web::Purpose::AsyncQualifier
+    } else {
+        crate::zsr_web::Purpose::Competition
+    };
     Ok(match kind {
-        SeedGenType::Mmr { config } => {
-            let purpose = if async_qualifier {
-                crate::mmr_web::Purpose::AsyncQualifier
-            } else {
-                crate::mmr_web::Purpose::Competition
-            };
-            state.roll_mmr_seed(config.settings.clone(), purpose, None, None, UnlockSpoilerLog::Never, None)
-        }
+        SeedGenType::Mmr { config } => state.roll_web_seed(config.settings.clone(), purpose, None, None, UnlockSpoilerLog::Never, None),
+        SeedGenType::OotrWeb { config } => state.roll_web_seed(config.settings.clone(), purpose, None, None, UnlockSpoilerLog::Never, None),
+        SeedGenType::TwwrWeb { config } => state.roll_web_seed(config.settings.clone(), purpose, None, None, UnlockSpoilerLog::Never, None),
         SeedGenType::Owr { config, build } => state.roll_pooled_owr_seed(config.clone(), *build),
         SeedGenType::AlttprDoorRando {
             source: AlttprDrSource::MutualChoices { config },
@@ -74,6 +74,10 @@ pub(crate) async fn validate_payload(
         (SeedGenType::Mmr { .. }, seed::Files::MmrWeb { .. })
             if data.get("encrypted").and_then(|v| v.as_bool()) == Some(true)
                 && data.get("locked").and_then(|v| v.as_bool()) == Some(true) => Ok(()),
+        (SeedGenType::OotrWeb { .. }, seed::Files::OotrWeb { .. })
+            if data.get("locked").and_then(|v| v.as_bool()) == Some(true) => Ok(()),
+        (SeedGenType::TwwrWeb { .. }, seed::Files::TwwrWeb { .. })
+            if data.get("locked").and_then(|v| v.as_bool()) == Some(true) => Ok(()),
         (SeedGenType::Owr { .. }, seed::Files::AlttprDoorRando { uuid, is_owr: true }) => {
             validate_patch(data, uuid, "OR_").await
         }

@@ -32,6 +32,7 @@ pub(crate) struct Config {
     pub(crate) avianart_api_key: Option<String>,
     #[serde(default)]
     pub(crate) mmr_api_key: Option<String>,
+    pub(crate) twwr_api_key: Option<String>,
     #[serde(default)]
     pub(crate) database: Option<ConfigDatabase>,
     #[serde(default)]

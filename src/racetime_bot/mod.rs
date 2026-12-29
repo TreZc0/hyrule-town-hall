@@ -525,7 +525,7 @@ impl seed_gen_type::SeedGenType {
                 ctx.say("!seed: The permalink validation hash for the race.")
                     .await?;
             }
-            Self::OoTR | Self::Mmr { .. } => {
+            Self::OoTRLegacy | Self::Mmr { .. } | Self::OotrWeb { .. } | Self::TwwrWeb { .. } => {
                 ctx.say("!seed: The settings used for this event.").await?;
             }
             Self::Owr { .. } => {
@@ -544,7 +544,7 @@ impl seed_gen_type::SeedGenType {
         args: &[String],
     ) -> Result<SeedCommandParseResult, Error> {
         Ok(match self {
-            Self::Mmr { .. } | Self::AlttprDoorRando { .. } | Self::AlttprAvianart { .. } => match args {
+            Self::Mmr { .. } | Self::OotrWeb { .. } | Self::TwwrWeb { .. } | Self::AlttprDoorRando { .. } | Self::AlttprAvianart { .. } => match args {
                 [] => SeedCommandParseResult::ConfiguredEvent { unlock_spoiler_log },
                 [arg] if arg == "base" => SeedCommandParseResult::ConfiguredEvent { unlock_spoiler_log },
                 [..] => SeedCommandParseResult::SendPresets { language: English, msg: "I didn’t quite understand that" },
@@ -668,7 +668,7 @@ impl seed_gen_type::SeedGenType {
                 },
                 [..] => SeedCommandParseResult::SendPresets { language: English, msg: "I didn’t quite understand that" },
             },
-            Self::OoTR => return Ok(SeedCommandParseResult::Error { language: English, msg: "This seed type rolls settings from the event config; use the bot’s !seed command in the race room instead.".into() }),
+            Self::OoTRLegacy => return Ok(SeedCommandParseResult::Error { language: English, msg: "This seed type rolls settings from the event config; use the bot’s !seed command in the race room instead.".into() }),
             Self::Owr { .. } => match args {
                 [] => SeedCommandParseResult::ConfiguredEvent { unlock_spoiler_log },
                 [arg] if arg == "base" => SeedCommandParseResult::ConfiguredEvent { unlock_spoiler_log },
@@ -733,7 +733,7 @@ pub(crate) struct GlobalState {
     insecure_http_client: reqwest::Client,
     league_api_key: String,
     startgg_token: String,
-    ootr_api_client: Arc<ootr_web::ApiClient>,
+    ootr_api_client: Arc<ootr_legacy::ApiClient>,
     pub(crate) discord_ctx: RwFuture<DiscordCtx>,
     #[cfg_attr(not(unix), allow(dead_code))]
     clean_shutdown: Arc<Mutex<CleanShutdown>>,
@@ -742,8 +742,9 @@ pub(crate) struct GlobalState {
     restream_team_members: Arc<RwLock<HashMap<String, (Instant, HashSet<String>)>>>,
     #[cfg_attr(not(unix), allow(dead_code))]
     avianart_api_key: Option<String>,
-    pub(crate) mmr_api_client: Arc<crate::mmr_web::ApiClient>,
-    pub(crate) mmr_async_lock: tokio::sync::Mutex<()>,
+    pub(crate) mmr_api_client: Arc<crate::zsr_web::ApiClient>,
+    pub(crate) twwr_api_client: Arc<crate::zsr_web::ApiClient>,
+    pub(crate) ootr_web_client: Arc<crate::zsr_web::ApiClient>,
 }
 
 impl TypeMapKey for GlobalState {
@@ -763,7 +764,9 @@ impl GlobalState {
         };
         let fail = |message: String| alttpr_dr_error_receiver(RollError::AlttprDe(message));
         match event.seed_gen_type.as_ref() {
-            Some(SeedGenType::Mmr { config }) => self.roll_mmr_seed(config.settings.clone(), crate::mmr_web::Purpose::AsyncQualifier, None, None, unlock, None),
+            Some(SeedGenType::Mmr { config }) => self.roll_web_seed(config.settings.clone(), crate::zsr_web::Purpose::AsyncQualifier, None, None, unlock, None),
+            Some(SeedGenType::TwwrWeb { config }) => self.roll_web_seed(config.settings.clone(), crate::zsr_web::Purpose::AsyncQualifier, None, None, unlock, None),
+            Some(SeedGenType::OotrWeb { config }) => self.roll_web_seed(config.settings.clone(), crate::zsr_web::Purpose::AsyncQualifier, None, None, unlock, None),
             Some(SeedGenType::TWWR { permalink }) => self.roll_twwr_seed(event.rando_version.clone(), permalink.clone(), unlock),
             Some(SeedGenType::AlttprAvianart { default_preset, .. }) => {
                 match event.single_settings.as_ref().and_then(|settings| settings.get("preset")).and_then(|preset| preset.as_str()).map(str::to_owned).or_else(|| default_preset.clone()) {
@@ -795,7 +798,7 @@ impl GlobalState {
                 if mode.is_none() { return fail("Configure a Qualifier mode in Round Modes before generating this seed.".into()); }
                 self.roll_boothisman_dr_seed(AlttprDeRaceOptions { mode, custom_choices: HashMap::new(), choices: Vec::new() }, *build)
             }
-            Some(SeedGenType::OoTR | SeedGenType::OotrRsl) => match (&event.rando_version, &event.single_settings) {
+            Some(SeedGenType::OoTRLegacy | SeedGenType::OotrRsl) => match (&event.rando_version, &event.single_settings) {
                 (Some(version), Some(settings)) => self.roll_seed(PrerollMode::Long, true, None, version.clone(), settings.clone(), unlock),
                 _ => fail("Configure the event's randomizer version and fixed settings before generating an async seed.".into()),
             },
@@ -813,14 +816,18 @@ impl GlobalState {
         insecure_http_client: reqwest::Client,
         league_api_key: String,
         startgg_token: String,
-        ootr_api_client: Arc<ootr_web::ApiClient>,
+        ootr_api_client: Arc<ootr_legacy::ApiClient>,
         discord_ctx: RwFuture<DiscordCtx>,
         clean_shutdown: Arc<Mutex<CleanShutdown>>,
         seed_metadata: Arc<RwLock<HashMap<String, SeedMetadata>>>,
         avianart_api_key: Option<String>,
         mmr_api_key: Option<String>,
+        twwr_api_key: Option<String>,
+        ootr_web_key: Option<String>,
     ) -> Self {
-        let mmr_api_client = Arc::new(crate::mmr_web::ApiClient::new(http_client.clone(), mmr_api_key));
+        let mmr_api_client = Arc::new(crate::zsr_web::ApiClient::new(&crate::zsr_web::MMR, http_client.clone(), mmr_api_key));
+        let twwr_api_client = Arc::new(crate::zsr_web::ApiClient::new(&crate::zsr_web::TWWR, http_client.clone(), twwr_api_key));
+        let ootr_web_client = Arc::new(crate::zsr_web::ApiClient::new(&crate::zsr_web::OOTR, http_client.clone(), ootr_web_key));
         Self {
             host_info: racetime::HostInfo {
                 hostname: Cow::Borrowed(racetime_host()),
@@ -840,7 +847,8 @@ impl GlobalState {
             seed_metadata,
             avianart_api_key,
             mmr_api_client,
-            mmr_async_lock: tokio::sync::Mutex::new(()),
+            twwr_api_client,
+            ootr_web_client,
             extra_room_senders: Arc::new(RwLock::new(HashMap::default())),
             restream_team_members: Arc::new(RwLock::new(HashMap::default())),
         }
@@ -1025,10 +1033,10 @@ impl GlobalState {
                         PrerollMode::Long => {}
                     }
                     match self.ootr_api_client.roll_seed_with_retry(update_tx.clone(), delay_until.deadline(), web_version, false, unlock_spoiler_log, settings).await {
-                        Ok(ootr_web::SeedInfo { id, gen_time, file_hash, file_stem, password }) => update_tx.send(SeedRollUpdate::Done {
+                        Ok(ootr_legacy::SeedInfo { id, gen_time, file_hash, file_stem, password }) => update_tx.send(SeedRollUpdate::Done {
                             seed: seed::Data {
                                 file_hash: Some(file_hash),
-                                seed_data: Some(seed::Files::OotrWeb {
+                                seed_data: Some(seed::Files::OotrLegacy {
                                     file_stem: Cow::Owned(file_stem),
                                     id, gen_time,
                                 }.to_seed_data_base()),
@@ -1517,11 +1525,11 @@ impl GlobalState {
         update_rx
     }
 
-    /// Serializes MMR race generation and reuses the same seed across async parts.
-    pub(crate) fn roll_mmr_seed(
+    /// Serializes website race generation and reuses the same seed across async parts.
+    pub(crate) fn roll_web_seed<S: crate::zsr_web::WebSettings>(
         self: Arc<Self>,
-        config: crate::mmr_web::Settings,
-        purpose: crate::mmr_web::Purpose,
+        config: S,
+        purpose: crate::zsr_web::Purpose,
         race: Option<Race>,
         roll_at: impl Into<SeedRollTiming>,
         unlock_spoiler_log: UnlockSpoilerLog,
@@ -1529,23 +1537,24 @@ impl GlobalState {
     ) -> mpsc::Receiver<SeedRollUpdate> {
         let roll_at = roll_at.into();
         let (tx, rx) = mpsc::channel(16);
+        let invalid = |message| crate::zsr_web::Error::Invalid(S::SITE.name, message);
         tokio::spawn(async move {
             if matches!(unlock_spoiler_log, UnlockSpoilerLog::Now | UnlockSpoilerLog::Progression) {
-                tx.send(SeedRollUpdate::Error(crate::mmr_web::Error::Invalid("MMR seeds must be locked until the race ends".into()).into())).await.allow_unreceived();
+                tx.send(SeedRollUpdate::Error(invalid("seeds must be locked until the race ends".into()).into())).await.allow_unreceived();
                 return;
             }
+            let client = S::client(&self);
             let result = async {
                 if let Some(delay) = roll_at.deadline().and_then(|at| (at - Utc::now()).to_std().ok()) { roll_at.wait(delay).await; }
                 let race_id = race.as_ref().map(|race| race.id);
-                let _guard = if race_id.is_some() { Some(self.mmr_async_lock.lock().await) } else { None };
+                let _guard = if race_id.is_some() { Some(client.race_lock.lock().await) } else { None };
                 let existing: Option<serde_json::Value> = if let Some(race_id) = race_id {
                     sqlx::query_scalar("SELECT seed_data FROM races WHERE id=$1")
                         .bind(i64::from(race_id)).fetch_one(&self.db_pool).await?
                 } else { None };
                 if let Some(existing) = &existing {
-                    if !matches!(seed::Files::from_seed_data(existing), Some(seed::Files::MmrWeb { .. }))
-                        || existing["encrypted"] != true || existing["locked"] != true {
-                        return Err(crate::mmr_web::Error::Invalid("The race already has an incompatible or unlocked seed".into()).into());
+                    if !S::is_reusable(existing) {
+                        return Err(invalid("The race already has an incompatible or unlocked seed".into()).into());
                     }
                 }
                 let mut config = config;
@@ -1553,22 +1562,22 @@ impl GlobalState {
                 if let (Some(race), Some(choices)) = (&race, &choice_config) {
                     let has_choices = choices.choices.as_object().is_some_and(|choices| !choices.is_empty());
                     if existing.is_some() && has_choices && choice_resolution::read(&self.db_pool, race.id).await?.is_none() {
-                        return Err(crate::mmr_web::Error::Invalid("This race already has a seed without saved choices. Create a replacement race to use player choices.".into()).into());
+                        return Err(invalid("This race already has a seed without saved choices. Create a replacement race to use player choices.".into()).into());
                     }
                     if let Some(snapshot) = choice_resolution::for_seed(&self.db_pool, race, choices).await? {
-                        config = config.with_choices(choices, &snapshot.resolved).map_err(crate::mmr_web::Error::Invalid)?;
+                        config = config.with_choices(choices, &snapshot.resolved).map_err(invalid)?;
                         let mut transaction = self.db_pool.begin().await?;
                         let event = race.event(&mut transaction).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
                         let delay_choice = event::stream_delay::StreamDelayChoice::scheduled_for_event(&event);
                         presentation = Some(snapshot.without_stream_delay(delay_choice).seed_presentation(choices));
                     } else if has_choices {
-                        return Err(crate::mmr_web::Error::Invalid("All participants must be registered before resolving race choices.".into()).into());
+                        return Err(invalid("All participants must be registered before resolving race choices.".into()).into());
                     }
                 }
                 if let Some(existing) = existing {
                     return Ok(seed::Data::from_seed_data_only(Some(existing), None, false));
                 }
-                let mut seed = self.mmr_api_client.roll(config, purpose, &tx).await?;
+                let mut seed = client.roll(config, purpose, &tx).await?;
                 if let (Some(data), Some(presentation)) = (&mut seed.seed_data, presentation) {
                     data["seed_presentation"] = presentation;
                 }
@@ -1576,7 +1585,7 @@ impl GlobalState {
                     let saved = sqlx::query("UPDATE races SET seed_data=$2 WHERE id=$1 AND seed_data IS NULL")
                         .bind(i64::from(race_id)).bind(seed.to_seed_data()).execute(&self.db_pool).await?;
                     if saved.rows_affected() != 1 {
-                        return Err(crate::mmr_web::Error::Invalid("The race seed changed while MMR was generating".into()).into());
+                        return Err(invalid("The race seed changed during generation".into()).into());
                     }
                 }
                 Ok::<_, RollError>(seed)
@@ -1603,7 +1612,9 @@ impl GlobalState {
             _ => UnlockSpoilerLog::Never,
         };
         match seed_gen_type {
-            SeedGenType::Mmr { config } => self.roll_mmr_seed(config.settings.clone(), crate::mmr_web::Purpose::Competition, Some(cal_event.race.clone()), None, unlock_spoiler_log, Some(config.choices.clone())),
+            SeedGenType::Mmr { config } => self.roll_web_seed(config.settings.clone(), crate::zsr_web::Purpose::Competition, Some(cal_event.race.clone()), None, unlock_spoiler_log, Some(config.choices.clone())),
+            SeedGenType::TwwrWeb { config } => self.roll_web_seed(config.settings.clone(), crate::zsr_web::Purpose::Competition, Some(cal_event.race.clone()), None, unlock_spoiler_log, Some(config.choices.clone())),
+            SeedGenType::OotrWeb { config } => self.roll_web_seed(config.settings.clone(), crate::zsr_web::Purpose::Competition, Some(cal_event.race.clone()), None, unlock_spoiler_log, Some(config.choices.clone())),
             SeedGenType::AlttprDoorRando {
                 source: AlttprDrSource::Boothisman,
                 build,
@@ -1867,15 +1878,15 @@ impl GlobalState {
                         let sleep_duration = rng().random_range(Duration::default()..max_sleep_duration);
                         delay_until.wait(sleep_duration).await;
                     }
-                    let ootr_web::SeedInfo { id, gen_time, file_hash, file_stem, password } = match self.ootr_api_client.roll_seed_with_retry(update_tx.clone(), None /* always limit to 3 tries per settings */, web_version, true, unlock_spoiler_log, settings).await {
+                    let ootr_legacy::SeedInfo { id, gen_time, file_hash, file_stem, password } = match self.ootr_api_client.roll_seed_with_retry(update_tx.clone(), None /* always limit to 3 tries per settings */, web_version, true, unlock_spoiler_log, settings).await {
                         Ok(data) => data,
-                        Err(ootr_web::Error::Retries { .. }) => continue,
+                        Err(ootr_legacy::Error::Retries { .. }) => continue,
                         Err(e) => return Err(e.into()), //TODO fall back to rolling locally for network errors
                     };
                     update_tx.send(SeedRollUpdate::Done {
                         seed: seed::Data {
                             file_hash: Some(file_hash),
-                            seed_data: Some(seed::Files::OotrWeb {
+                            seed_data: Some(seed::Files::OotrLegacy {
                                 file_stem: Cow::Owned(file_stem),
                                 id, gen_time,
                             }.to_seed_data_base()),
@@ -2121,6 +2132,8 @@ pub(crate) fn start_practice_seed_roll(
                 Some(SeedRollUpdate::Done { seed, .. }) => {
                     break match seed.files() {
                         Some(seed::Files::MmrWeb { id, hash, .. }) => event::PracticeSeedStatus::Done(event::PracticeSeedResult::SeedLink { url: format!("https://mmrandomizer.com/seed/get?id={id}"), label: "Open Seed on MM Randomizer".into(), seed_hash: Some(hash) }),
+                        Some(seed::Files::OotrWeb { id, hash }) => event::PracticeSeedStatus::Done(event::PracticeSeedResult::SeedLink { url: crate::zsr_web::OOTR.seed_url(&id, None), label: "Open Seed on OoT Randomizer".into(), seed_hash: Some(hash) }),
+                        Some(seed::Files::TwwrWeb { id, hash, .. }) => event::PracticeSeedStatus::Done(event::PracticeSeedResult::SeedLink { url: crate::zsr_web::TWWR.seed_url(&id, None), label: "Open Seed on TWW Randomizer".into(), seed_hash: Some(vec![hash]) }),
                         Some(seed::Files::AvianartSeed {
                             ref hash,
                             ref seed_hash,
@@ -2469,7 +2482,7 @@ async fn roll_seed_locally(
 #[cfg_attr(unix, async_proto(via = (String, String)))]
 pub(crate) enum RollError {
     #[error(transparent)]
-    Mmr(#[from] crate::mmr_web::Error),
+    Web(#[from] crate::zsr_web::Error),
     #[error("This seed generator does not support automated async races")]
     UnsupportedGenerator,
     #[error(transparent)]
@@ -2487,7 +2500,7 @@ pub(crate) enum RollError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    OotrWeb(#[from] ootr_web::Error),
+    OotrLegacy(#[from] ootr_legacy::Error),
     #[error(transparent)]
     ParseInt(#[from] std::num::ParseIntError),
     #[cfg(unix)]
@@ -2693,14 +2706,14 @@ impl SeedRollUpdate {
                         }
                         if let Some(preset) = rsl_preset {
                             match seed.files().expect("received seed with no files") {
-                                seed::Files::MmrWeb { .. } | seed::Files::AlttprDoorRando { .. } => unreachable!(), // no MMR RSL
+                                seed::Files::MmrWeb { .. } | seed::Files::OotrWeb { .. } | seed::Files::TwwrWeb { .. } | seed::Files::AlttprDoorRando { .. } => unreachable!(), // no website generator RSL
                                 seed::Files::MidosHouse { file_stem, .. } => {
                                     sqlx::query!(
                                         "INSERT INTO rsl_seeds (room, file_stem, preset, hash1, hash2, hash3, hash4, hash5) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                                         format!("https://{}{}", racetime_host(), ctx.data().await.url), &*file_stem, preset as _, hash1 as _, hash2 as _, hash3 as _, hash4 as _, hash5 as _,
                                     ).execute(db_pool).await.to_racetime()?;
                                 }
-                                seed::Files::OotrWeb { id, gen_time, file_stem } => {
+                                seed::Files::OotrLegacy { id, gen_time, file_stem } => {
                                     sqlx::query!(
                                         "INSERT INTO rsl_seeds (room, file_stem, preset, web_id, web_gen_time, hash1, hash2, hash3, hash4, hash5) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                                         format!("https://{}{}", racetime_host(), ctx.data().await.url), &*file_stem, preset as _, id as i64, gen_time, hash1 as _, hash2 as _, hash3 as _, hash4 as _, hash5 as _,
@@ -2728,7 +2741,9 @@ impl SeedRollUpdate {
                     }
                     seed::Files::MidosHouse { file_stem, .. } => format!("{}/seed/{file_stem}", base_uri()),
                     seed::Files::MmrWeb { id, .. } => format!("https://mmrandomizer.com/seed/get?id={id}"),
-                    seed::Files::OotrWeb { id, .. } => format!("https://ootrandomizer.com/seed/get?id={id}"),
+                    seed::Files::OotrLegacy { id, .. } => format!("https://ootrandomizer.com/seed/get?id={id}"),
+                    seed::Files::OotrWeb { id, .. } => crate::zsr_web::OOTR.seed_url(&id, None),
+            seed::Files::TwwrWeb { id, .. } => crate::zsr_web::TWWR.seed_url(&id, None),
                     seed::Files::TriforceBlitz { is_dev: false, uuid } => format!("https://www.triforceblitz.com/seed/{uuid}"),
                     seed::Files::TriforceBlitz { is_dev: true, uuid } => format!("https://dev.triforceblitz.com/seeds/{uuid}"),
                     seed::Files::TfbSotd { ordinal, .. } => format!("https://www.triforceblitz.com/seed/daily/{ordinal}"),
@@ -2758,7 +2773,7 @@ impl SeedRollUpdate {
                     1 // Default to OOTR if no official data
                 };
 
-                if let Some(seed::Files::MmrWeb { hash, .. }) = seed.files() {
+                if let Some(seed::Files::MmrWeb { hash, .. } | seed::Files::OotrWeb { hash, .. }) = seed.files() {
                     let mut transaction = ctx.global_state.db_pool.begin().await.to_racetime()?;
                     let formatted = format_hash_with_game_id(hash, &mut transaction, game_id_for_hash).await.to_racetime()?;
                     ctx.say(format!("Seed Hash: {formatted}")).await?;
@@ -2770,6 +2785,12 @@ impl SeedRollUpdate {
                         format!("Hash de la seed : {formatted_hash}")
                     } else {
                         format!("Seed Hash: {formatted_hash}")
+                    }).await?;
+                } else if let Some(seed::Files::TwwrWeb { hash, .. }) = seed.files() {
+                    ctx.say(if let French = language {
+                        format!("Hash de la seed : {hash}")
+                    } else {
+                        format!("Seed Hash: {hash}")
                     }).await?;
                 } else if let Some(seed::Files::TwwrPermalink { seed_hash, .. }) = seed.files() {
                     if !seed_hash.is_empty() {
@@ -2814,7 +2835,7 @@ impl SeedRollUpdate {
                         } else {
                             unimplemented!("distant future Triforce Blitz SotD")
                         }
-                    } else if matches!(seed.files(), Some(seed::Files::MmrWeb { .. }) | Some(seed::Files::OotrWeb { .. }) | Some(seed::Files::MidosHouse { .. })) {
+                    } else if matches!(seed.files(), Some(seed::Files::MmrWeb { .. }) | Some(seed::Files::OotrWeb { .. }) | Some(seed::Files::TwwrWeb { .. }) | Some(seed::Files::OotrLegacy { .. }) | Some(seed::Files::MidosHouse { .. })) {
                         ctx.say(if let French = language {
                             "Le spoiler log sera disponible sur le lien de la seed après la seed."
                         } else {
@@ -2926,7 +2947,7 @@ impl SeedRollUpdate {
                 roll_failed.store(false, atomic::Ordering::SeqCst);
                 lock!(@write state = state; *state = RaceState::Rolled(seed));
             }
-            Self::Error(RollError::Retries { num_retries, last_error }) | Self::Error(RollError::OotrWeb(ootr_web::Error::Retries { num_retries, last_error })) => {
+            Self::Error(RollError::Retries { num_retries, last_error }) | Self::Error(RollError::OotrLegacy(ootr_legacy::Error::Retries { num_retries, last_error })) => {
                 if let Some(last_error) = last_error {
                     eprintln!("seed rolling failed {num_retries} times, sample error:\n{last_error}");
                 } else {
@@ -3071,7 +3092,7 @@ async fn format_hash_with_game_id(
     Ok(emojis.join(" "))
 }
 
-fn format_password(password: [OcarinaNote; 6]) -> impl fmt::Display {
+pub(crate) fn format_password(password: [OcarinaNote; 6]) -> impl fmt::Display {
     password
         .into_iter()
         .map(|icon| icon.to_racetime_emoji())
@@ -3276,8 +3297,11 @@ async fn set_bot_raceinfo(
     // For TWWR, we handle the format differently (permalink + seed hash on one line)
     let is_twwr = matches!(seed.files(), Some(seed::Files::TwwrPermalink { .. }));
 
-    let mmr_hash = match seed.files() { Some(seed::Files::MmrWeb { hash, .. }) => Some(hash), _ => None };
-    let file_hash_str = if let Some(hash) = mmr_hash.clone() {
+    let mmr_hash = match seed.files() { Some(seed::Files::MmrWeb { hash, .. } | seed::Files::OotrWeb { hash, .. }) => Some(hash), _ => None };
+    let twwr_web_hash = match seed.files() { Some(seed::Files::TwwrWeb { hash, .. }) => Some(hash), _ => None };
+    let file_hash_str = if let Some(hash) = twwr_web_hash.clone() {
+        hash
+    } else if let Some(hash) = mmr_hash.clone() {
         format_hash_with_game_id(hash, transaction, game_id).await.to_racetime()?
     } else if !is_twwr && extra.file_hash.is_some() {
         format_hash_with_game_id(extra.file_hash.clone().unwrap(), transaction, game_id)
@@ -3293,7 +3317,7 @@ async fn set_bot_raceinfo(
             .map(|preset| format!("{}\n", preset.race_info()))
             .unwrap_or_default(),
         file_hash = file_hash_str,
-        sep = if !is_twwr && extra.file_hash.is_some() && extra.password.is_some() && show_password
+        sep = if !is_twwr && (mmr_hash.is_some() || extra.file_hash.is_some()) && extra.password.is_some() && show_password
         {
             " | "
         } else {
@@ -3304,7 +3328,7 @@ async fn set_bot_raceinfo(
             .filter(|_| show_password)
             .map(|password| format_password(password).to_string())
             .unwrap_or_default(),
-        newline = if mmr_hash.is_some() || (!is_twwr && extra.file_hash.is_some())
+        newline = if mmr_hash.is_some() || twwr_web_hash.is_some() || (!is_twwr && extra.file_hash.is_some())
             || extra.password.is_some() && show_password
         {
             "\n"
@@ -3323,7 +3347,9 @@ async fn set_bot_raceinfo(
                 patcher_url.to_string()
             }
             seed::Files::MidosHouse { file_stem, .. } => format!("{}/seed/{file_stem}", base_uri()),
-            seed::Files::OotrWeb { id, .. } =>
+            seed::Files::OotrWeb { id, .. } => crate::zsr_web::OOTR.seed_url(&id, None),
+            seed::Files::TwwrWeb { id, .. } => crate::zsr_web::TWWR.seed_url(&id, None),
+            seed::Files::OotrLegacy { id, .. } =>
                 format!("https://ootrandomizer.com/seed/get?id={id}"),
             seed::Files::TriforceBlitz {
                 is_dev: false,
@@ -5948,12 +5974,36 @@ impl Handler {
                     PrerollMode::Medium => release_at.map(|at| at - TimeDelta::minutes(15)),
                     PrerollMode::Long => None,
                 };
-                let updates = Arc::clone(&ctx.global_state).roll_mmr_seed(config.settings, crate::mmr_web::Purpose::Competition, Some(cal_event.race.clone()), SeedRollTiming::new(roll_at, self.force_roll.clone()), unlock_spoiler_log, Some(config.choices));
+                let updates = Arc::clone(&ctx.global_state).roll_web_seed(config.settings, crate::zsr_web::Purpose::Competition, Some(cal_event.race.clone()), SeedRollTiming::new(roll_at, self.force_roll.clone()), unlock_spoiler_log, Some(config.choices));
                 self.roll_seed_inner(ctx, cal_event.start().map(|start| start - DEFAULT_SEED_RELEASE_LEAD), updates,
                     language, article, "Majora's Mask Randomizer seed".into(), false).await;
             }
+            Some(seed_gen_type::SeedGenType::OotrWeb { config }) => {
+                let release_at = cal_event.start().map(|start| start - DEFAULT_SEED_RELEASE_LEAD);
+                let roll_at = match self.effective_preroll_mode() {
+                    PrerollMode::None => release_at,
+                    PrerollMode::Short => release_at.map(|at| at - TimeDelta::minutes(5)),
+                    PrerollMode::Medium => release_at.map(|at| at - TimeDelta::minutes(15)),
+                    PrerollMode::Long => None,
+                };
+                let updates = Arc::clone(&ctx.global_state).roll_web_seed(config.settings, crate::zsr_web::Purpose::Competition, Some(cal_event.race.clone()), SeedRollTiming::new(roll_at, self.force_roll.clone()), unlock_spoiler_log, Some(config.choices));
+                self.roll_seed_inner(ctx, cal_event.start().map(|start| start - DEFAULT_SEED_RELEASE_LEAD), updates,
+                    language, article, "Ocarina of Time Randomizer seed".into(), false).await;
+            }
+            Some(seed_gen_type::SeedGenType::TwwrWeb { config }) => {
+                let release_at = cal_event.start().map(|start| start - DEFAULT_SEED_RELEASE_LEAD);
+                let roll_at = match self.effective_preroll_mode() {
+                    PrerollMode::None => release_at,
+                    PrerollMode::Short => release_at.map(|at| at - TimeDelta::minutes(5)),
+                    PrerollMode::Medium => release_at.map(|at| at - TimeDelta::minutes(15)),
+                    PrerollMode::Long => None,
+                };
+                let updates = Arc::clone(&ctx.global_state).roll_web_seed(config.settings, crate::zsr_web::Purpose::Competition, Some(cal_event.race.clone()), SeedRollTiming::new(roll_at, self.force_roll.clone()), unlock_spoiler_log, Some(config.choices));
+                self.roll_seed_inner(ctx, cal_event.start().map(|start| start - DEFAULT_SEED_RELEASE_LEAD), updates,
+                    language, article, "Wind Waker Randomizer seed".into(), false).await;
+            }
             Some(
-                seed_gen_type::SeedGenType::OoTR
+                seed_gen_type::SeedGenType::OoTRLegacy
                 | seed_gen_type::SeedGenType::OotrRsl,
             )
             | None => {
@@ -6229,14 +6279,14 @@ impl Handler {
                 RaceState::Rolled(ref seed) if seed.seed_data.is_some() => if self.official_data.as_ref().is_none_or(|official_data| !official_data.cal_event.is_private_async_part()) {
                     if let UnlockSpoilerLog::Progression | UnlockSpoilerLog::After = self.effective_unlock_spoiler_log(false /* we may try to unlock a log that's already unlocked, but other than that, this assumption doesn't break anything */) {
                         match seed.files() {
-                            Some(seed::Files::MmrWeb { .. }) => {} // Completion reconciliation checks every linked race.
+                            Some(seed::Files::MmrWeb { .. } | seed::Files::OotrWeb { .. } | seed::Files::TwwrWeb { .. }) => {} // Completion reconciliation checks every linked race.
                             // Door Rando and both OWR builds (regular/tournament) share this seed type.
                             Some(seed::Files::AlttprDoorRando { .. }) => {} // Spoilers remain private.
                             Some(seed::Files::MidosHouse { file_stem, locked_spoiler_log_path }) => if let Some(locked_spoiler_log_path) = locked_spoiler_log_path {
                                 lock!(@write seed_metadata = ctx.global_state.seed_metadata; seed_metadata.remove(&*file_stem));
                                 fs::rename(&locked_spoiler_log_path, Path::new(seed::DIR).join(format!("{file_stem}_Spoiler.json"))).await.to_racetime()?;
                             },
-                            Some(seed::Files::OotrWeb { id, file_stem, .. }) => {
+                            Some(seed::Files::OotrLegacy { id, file_stem, .. }) => {
                                 ctx.global_state.ootr_api_client.unlock_spoiler_log(id).await.to_racetime()?;
                                 let spoiler_log = ctx.global_state.ootr_api_client.seed_details(id).await.to_racetime()?.spoiler_log;
                                 fs::write(Path::new(seed::DIR).join(format!("{file_stem}_Spoiler.json")), &spoiler_log).await.to_racetime()?;
@@ -6820,7 +6870,7 @@ impl RaceHandler<GlobalState> for Handler {
                                 file_hash: None,
                                 password: None, //TODO get from API
                                 seed_data: Some(
-                                    seed::Files::OotrWeb {
+                                    seed::Files::OotrLegacy {
                                         gen_time: Utc::now(),
                                         file_stem: Cow::Owned(
                                             ctx.global_state
@@ -7699,6 +7749,8 @@ impl RaceHandler<GlobalState> for Handler {
                             | seed_gen_type::SeedGenType::OotrRsl
                             | seed_gen_type::SeedGenType::TWWR { .. }
                             | seed_gen_type::SeedGenType::Mmr { .. }
+                            | seed_gen_type::SeedGenType::TwwrWeb { .. }
+                            | seed_gen_type::SeedGenType::OotrWeb { .. }
                         )) {
                         let mut transaction = ctx.global_state.db_pool.begin().await.to_racetime()?;
                         let unlock_spoiler_log = self.effective_unlock_spoiler_log(
@@ -9008,13 +9060,51 @@ async fn prepare_seeds(
                     let config = config.clone();
                     let unlock = if event.spoiler_unlock == "after" { UnlockSpoilerLog::After } else { UnlockSpoilerLog::Never };
                     transaction.commit().await?;
-                    let mut updates = Arc::clone(&global_state).roll_mmr_seed(config.settings, crate::mmr_web::Purpose::Competition, Some(race.clone()), None, unlock, Some(config.choices));
+                    let mut updates = Arc::clone(&global_state).roll_web_seed(config.settings, crate::zsr_web::Purpose::Competition, Some(race.clone()), None, unlock, Some(config.choices));
                     loop {
                         select! {
                             () = &mut shutdown => break 'outer,
                             update = updates.recv() => match update {
                                 Some(SeedRollUpdate::Done { .. }) | None => break,
                                 Some(SeedRollUpdate::Error(error)) => { log::warn!("MMR preroll failed for race {}: {error}", race.id); break; }
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(seed_gen_type::SeedGenType::OotrWeb { config }) = &event.seed_gen_type {
+                if event.preroll_mode == "long" && race.cal_events().filter_map(|part| part.start()).min().is_some_and(|start| start > Utc::now()) {
+                    let config = config.clone();
+                    let unlock = if event.spoiler_unlock == "after" { UnlockSpoilerLog::After } else { UnlockSpoilerLog::Never };
+                    transaction.commit().await?;
+                    let mut updates = Arc::clone(&global_state).roll_web_seed(config.settings, crate::zsr_web::Purpose::Competition, Some(race.clone()), None, unlock, Some(config.choices));
+                    loop {
+                        select! {
+                            () = &mut shutdown => break 'outer,
+                            update = updates.recv() => match update {
+                                Some(SeedRollUpdate::Done { .. }) | None => break,
+                                Some(SeedRollUpdate::Error(error)) => { log::warn!("OoTR preroll failed for race {}: {error}", race.id); break; }
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(seed_gen_type::SeedGenType::TwwrWeb { config }) = &event.seed_gen_type {
+                if event.preroll_mode == "long" && race.cal_events().filter_map(|part| part.start()).min().is_some_and(|start| start > Utc::now()) {
+                    let config = config.clone();
+                    let unlock = if event.spoiler_unlock == "after" { UnlockSpoilerLog::After } else { UnlockSpoilerLog::Never };
+                    transaction.commit().await?;
+                    let mut updates = Arc::clone(&global_state).roll_web_seed(config.settings, crate::zsr_web::Purpose::Competition, Some(race.clone()), None, unlock, Some(config.choices));
+                    loop {
+                        select! {
+                            () = &mut shutdown => break 'outer,
+                            update = updates.recv() => match update {
+                                Some(SeedRollUpdate::Done { .. }) | None => break,
+                                Some(SeedRollUpdate::Error(error)) => { log::warn!("TWWR preroll failed for race {}: {error}", race.id); break; }
                                 _ => (),
                             }
                         }
@@ -9098,7 +9188,7 @@ async fn prepare_seeds(
         }
         let pool_events = sqlx::query_as::<_, PoolEvent>(
             "SELECT racetime_goal_slug, spoiler_unlock, rando_version, single_settings FROM events
-             WHERE seed_gen_type IS NOT NULL AND seed_gen_type <> 'mmr' AND preroll_mode='long'
+             WHERE seed_gen_type IS NOT NULL AND seed_gen_type NOT IN ('mmr', 'ootr', 'twwr_web') AND preroll_mode='long'
                AND single_settings IS NOT NULL AND (end_time IS NULL OR end_time > NOW())"
         ).fetch_all(&global_state.db_pool).await?;
         for row in pool_events {

@@ -2953,7 +2953,7 @@ pub(crate) enum Error {
     #[error(transparent)]
     Event(#[from] event::DataError),
     #[error(transparent)]
-    OotrWeb(#[from] ootr_web::Error),
+    OotrLegacy(#[from] ootr_legacy::Error),
     #[error(transparent)]
     ParseInt(#[from] std::num::ParseIntError),
     #[error(transparent)]
@@ -3006,7 +3006,7 @@ impl IsNetworkError for Error {
             Self::Discord(_) => false,
             Self::Draft(e) => e.is_network_error(),
             Self::Event(_) => false,
-            Self::OotrWeb(e) => e.is_network_error(),
+            Self::OotrLegacy(e) => e.is_network_error(),
             Self::ParseInt(_) => false,
             Self::Reqwest(e) => e.is_network_error(),
             Self::SeedData(e) => e.is_network_error(),
@@ -6882,7 +6882,7 @@ pub(crate) async fn auto_import_races(
 pub(crate) async fn practice_seed(
     pool: &State<PgPool>,
     http_client: &State<reqwest::Client>,
-    ootr_api_client: &State<Arc<ootr_web::ApiClient>>,
+    ootr_api_client: &State<Arc<ootr_legacy::ApiClient>>,
     series: Series,
     event: &str,
     id: Id<Races>,
@@ -8732,7 +8732,7 @@ pub(crate) async fn edit_race_post(
             }
             if let (Some(id), Some(gen_time), Some(file_stem)) = (web_id, web_gen_time, file_stem) {
                 race.seed.seed_data = Some(
-                    seed::Files::OotrWeb {
+                    seed::Files::OotrLegacy {
                         id,
                         gen_time,
                         file_stem: Cow::Owned(file_stem),

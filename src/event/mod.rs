@@ -1113,7 +1113,7 @@ impl<'a> Data<'a> {
                 @let is_ootr = self.game(&mut *transaction).await?.map(|g| g.name == "ootr").unwrap_or(false);
                 @let practice_seed_url = {
                     let has_practice = match &self.seed_gen_type {
-                        Some(SeedGenType::Mmr { .. } | SeedGenType::Owr { .. }) => true,
+                        Some(SeedGenType::Mmr { .. } | SeedGenType::OotrWeb { .. } | SeedGenType::TwwrWeb { .. } | SeedGenType::Owr { .. }) => true,
                         Some(SeedGenType::AlttprDoorRando { source: AlttprDrSource::Boothisman, practice_modes, .. }) => !practice_modes.is_empty(),
                         Some(SeedGenType::AlttprDoorRando { source: AlttprDrSource::MutualChoices { .. }, .. }) => true,
                         Some(generator @ SeedGenType::AlttprAvianart { .. }) => !practice::avianart_presets(generator).is_empty(),
@@ -1299,7 +1299,7 @@ pub(crate) enum Error {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    OotrWeb(#[from] ootr_web::Error),
+    OotrLegacy(#[from] ootr_legacy::Error),
     #[error(transparent)]
     Page(#[from] PageError),
     #[error(transparent)]
@@ -1337,7 +1337,7 @@ impl IsNetworkError for Error {
             Self::Game(_) => false,
             Self::Io(e) => e.is_network_error(),
             Self::Json(_) => false,
-            Self::OotrWeb(e) => e.is_network_error(),
+            Self::OotrLegacy(e) => e.is_network_error(),
             Self::Page(e) => e.is_network_error(),
             Self::PooledQualifier(_) => false,
             Self::Reqwest(e) => e.is_network_error(),
@@ -5001,7 +5001,7 @@ pub(crate) async fn practice_seed(
     let data = Data::new(&mut transaction, series, event)
         .await?
         .ok_or(StatusOrError::Status(Status::NotFound))?;
-    let is_ootr = matches!(data.seed_gen_type, Some(SeedGenType::OoTR));
+    let is_ootr = matches!(data.seed_gen_type, Some(SeedGenType::OoTRLegacy));
 
     let me_opt = me;
     let header = data
@@ -5012,7 +5012,7 @@ pub(crate) async fn practice_seed(
     let chests = data.chests().await?;
 
     let form_content = match &data.seed_gen_type {
-        Some(generator @ SeedGenType::Mmr { .. }) => full_form(form_uri, csrf.as_ref(), html! {
+        Some(generator @ (SeedGenType::Mmr { .. } | SeedGenType::OotrWeb { .. } | SeedGenType::TwwrWeb { .. })) => full_form(form_uri, csrf.as_ref(), html! {
             p : "Generate a practice seed with this event's settings. Spoilers remain locked.";
             @if !generator.radio_choice_suggestions().is_empty() {
                 p : "Check any optional choices to include. Leave all unchecked for base settings.";
@@ -5202,7 +5202,7 @@ pub(crate) async fn practice_seed_post(
     pool: &State<PgPool>,
     global_state: &State<Arc<racetime_bot::GlobalState>>,
     practice_seeds: &State<PracticeSeeds>,
-    ootr_api_client: &State<Arc<ootr_web::ApiClient>>,
+    ootr_api_client: &State<Arc<ootr_legacy::ApiClient>>,
     me: Option<User>,
     csrf: Option<CsrfToken>,
     series: Series,
@@ -5220,7 +5220,7 @@ pub(crate) async fn practice_seed_post(
         .await?
         .ok_or(StatusOrError::Status(Status::NotFound))?;
     let mut seed_gen_type = data.seed_gen_type.clone();
-    let is_ootr = matches!(seed_gen_type, Some(SeedGenType::OoTR));
+    let is_ootr = matches!(seed_gen_type, Some(SeedGenType::OoTRLegacy));
 
     practice::validate_form(
         seed_gen_type.as_ref().ok_or(StatusOrError::Status(Status::NotFound))?,
@@ -5285,7 +5285,37 @@ pub(crate) async fn practice_seed_post(
             }).collect();
             match config.settings_for(&choices) {
                 Ok(settings) => {
-                    let rx = Arc::clone(global_state.inner()).roll_mmr_seed(settings, crate::mmr_web::Purpose::Practice, None, None, UnlockSpoilerLog::Never, None);
+                    let rx = Arc::clone(global_state.inner()).roll_web_seed(settings, crate::zsr_web::Purpose::Practice, None, None, UnlockSpoilerLog::Never, None);
+                    racetime_bot::start_practice_seed_roll(Arc::clone(&seeds), job_id, rx, choice_labels);
+                }
+                Err(error) => seeds.write().await.finish(job_id, PracticeSeedStatus::Error(error)),
+            }
+        }
+        SeedGenType::OotrWeb { config } => {
+            transaction.commit().await?;
+            let choices = form.choices.iter().map(|key| (key.clone(), true)).collect();
+            let choice_labels = form.choices.iter().map(|key| {
+                config.choices.choices.get(key).and_then(|entry| entry.get("label"))
+                    .and_then(serde_json::Value::as_str).unwrap_or(key).to_owned()
+            }).collect();
+            match config.settings_for(&choices) {
+                Ok(settings) => {
+                    let rx = Arc::clone(global_state.inner()).roll_web_seed(settings, crate::zsr_web::Purpose::Practice, None, None, UnlockSpoilerLog::Never, None);
+                    racetime_bot::start_practice_seed_roll(Arc::clone(&seeds), job_id, rx, choice_labels);
+                }
+                Err(error) => seeds.write().await.finish(job_id, PracticeSeedStatus::Error(error)),
+            }
+        }
+        SeedGenType::TwwrWeb { config } => {
+            transaction.commit().await?;
+            let choices = form.choices.iter().map(|key| (key.clone(), true)).collect();
+            let choice_labels = form.choices.iter().map(|key| {
+                config.choices.choices.get(key).and_then(|entry| entry.get("label"))
+                    .and_then(serde_json::Value::as_str).unwrap_or(key).to_owned()
+            }).collect();
+            match config.settings_for(&choices) {
+                Ok(settings) => {
+                    let rx = Arc::clone(global_state.inner()).roll_web_seed(settings, crate::zsr_web::Purpose::Practice, None, None, UnlockSpoilerLog::Never, None);
                     racetime_bot::start_practice_seed_roll(Arc::clone(&seeds), job_id, rx, choice_labels);
                 }
                 Err(error) => seeds.write().await.finish(job_id, PracticeSeedStatus::Error(error)),

@@ -146,6 +146,8 @@ pub(super) fn validate_form(
 ) -> Result<(), Status> {
     let allowed_choices: Vec<String> = match generator {
         SeedGenType::Mmr { config } => racetime_bot::owr_choice_keys(&config.choices),
+        SeedGenType::TwwrWeb { config } => racetime_bot::owr_choice_keys(&config.choices),
+        SeedGenType::OotrWeb { config } => racetime_bot::owr_choice_keys(&config.choices),
         SeedGenType::Owr { config, .. } => {
             let selected = config.select(form.baseline.as_deref()).map_err(|_| Status::UnprocessableEntity)?;
             racetime_bot::owr_choice_keys(&selected)
@@ -204,8 +206,10 @@ pub(super) fn validate_form(
             }
         }
         SeedGenType::Owr { .. }
-        | SeedGenType::OoTR
+        | SeedGenType::OoTRLegacy
         | SeedGenType::Mmr { .. }
+        | SeedGenType::TwwrWeb { .. }
+        | SeedGenType::OotrWeb { .. }
         | SeedGenType::TWWR { .. }
         | SeedGenType::AlttprDoorRando {
             source: AlttprDrSource::MutualChoices { .. },

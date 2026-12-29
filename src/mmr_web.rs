@@ -1,51 +1,8 @@
 //! API-only MMR generation: https://mmrandomizer.com/api/docs.
 use crate::prelude::*;
-use reqwest::{Method, StatusCode};
+use crate::zsr_web::{self, ApiClient, Error, Purpose, WebSettings};
 
-/// Event choices stay separate from the settings sent to the MMR API.
-#[derive(Debug, Clone)]
-#[cfg_attr(unix, derive(async_proto::Protocol))]
-pub(crate) struct EventConfig {
-    pub(crate) settings: Settings,
-    pub(crate) choices: racetime_bot::seed_gen_type::OwrEventConfig,
-}
-
-impl EventConfig {
-    pub(crate) fn parse(value: &serde_json::Value) -> Result<Self, String> {
-        let mut fields = value.as_object().ok_or("MMR configuration must be a JSON object.")?.clone();
-        let choices = fields.remove("choices").unwrap_or(json!({}));
-        let timing = fields.remove("choice_resolution").unwrap_or(json!("seed_rolling"));
-        let settings = Settings::parse(&serde_json::Value::Object(fields))?;
-        let choice_config = json!({
-            "base_settings": settings.settings,
-            "choices": choices,
-            "choice_resolution": timing,
-        });
-        event::configuration::validate_choices(&choice_config)?;
-        let choices = racetime_bot::seed_gen_type::OwrEventConfig::parse(&choice_config)?;
-        for (key, entry) in choices.choices.as_object().into_iter().flatten() {
-            for field in entry.as_object().unwrap().keys() {
-                if !matches!(field.as_str(), "label" | "value_labels" | "settings" | "priority" | "supercedes" | "hidden_for_async") {
-                    return Err(format!("MMR choice {key}: unsupported field {field}. Put flat MMR settings in settings."));
-                }
-            }
-            if entry.get("label").is_some_and(|label| !label.is_string())
-                || entry.get("value_labels").and_then(serde_json::Value::as_object)
-                    .is_some_and(|labels| labels.values().any(|label| !label.is_string()))
-            {
-                return Err(format!("MMR choice {key}: labels must be strings."));
-            }
-            // Validate even disabled or superseded patches before accepting the event.
-            settings.with_choices(&choices, &[(key.clone(), true)].into())
-                .map_err(|error| format!("MMR choice {key}: {error}"))?;
-        }
-        Ok(Self { settings, choices })
-    }
-
-    pub(crate) fn settings_for(&self, resolved: &HashMap<String, bool>) -> Result<Settings, String> {
-        self.settings.with_choices(&self.choices, resolved)
-    }
-}
+pub(crate) type EventConfig = zsr_web::EventConfig<Settings>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,21 +19,24 @@ fn master() -> String {
 }
 
 impl Settings {
-    pub(crate) fn parse(value: &serde_json::Value) -> Result<Self, String> {
-        let config: Self = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-        config.validate()?;
-        Ok(config)
+    fn api_version(&self) -> String {
+        if self.branch == "master" {
+            self.version.clone()
+        } else {
+            format!("{}_{}", self.branch, self.version)
+        }
+    }
+}
+
+impl WebSettings for Settings {
+    const SITE: &'static zsr_web::Site = &zsr_web::MMR;
+
+    fn settings(&self) -> &serde_json::Value {
+        &self.settings
     }
 
-    pub(crate) fn with_choices(
-        &self,
-        choices: &racetime_bot::seed_gen_type::OwrEventConfig,
-        resolved: &HashMap<String, bool>,
-    ) -> Result<Self, String> {
-        let mut config = self.clone();
-        config.settings = racetime_bot::apply_settings_choices(&self.settings, &choices.choices, resolved);
-        config.validate()?;
-        Ok(config)
+    fn settings_mut(&mut self) -> &mut serde_json::Value {
+        &mut self.settings
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -120,70 +80,9 @@ impl Settings {
         Ok(())
     }
 
-    fn api_version(&self) -> String {
-        if self.branch == "master" {
-            self.version.clone()
-        } else {
-            format!("{}_{}", self.branch, self.version)
-        }
-    }
-
-    fn body(&self) -> serde_json::Value {
-        let mut settings = self.settings.clone();
-        settings["OutputSettings.GenerateSpoilerLog"] = json!(true);
-        settings
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) enum Purpose {
-    Practice,
-    Competition,
-    AsyncQualifier,
-}
-
-pub(crate) fn seed_url(id: &str, secret: Option<&str>) -> String {
-    let mut url = format!("https://mmrandomizer.com/seed/get?id={id}");
-    if let Some(secret) = secret {
-        url.push_str(&format!("&seedAuth={secret}"));
-    }
-    url
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
-    #[error("MMR API key is not configured")]
-    MissingKey,
-    #[error("MMR: {0}")]
-    Invalid(String),
-    #[error("MMR API {operation} returned HTTP {status}")]
-    Http { operation: String, status: u16 },
-    #[error("MMR API request failed: {0}")]
-    Network(reqwest::Error),
-    #[error("MMR generation timed out")]
-    Timeout,
-}
-
-pub(crate) struct ApiClient {
-    http: reqwest::Client,
-    key: Option<String>,
-    base: String,
-    next_request: tokio::sync::Mutex<Instant>,
-}
-
-impl ApiClient {
-    pub(crate) fn new(http: reqwest::Client, key: Option<String>) -> Self {
-        Self {
-            http,
-            key: key.filter(|s| !s.trim().is_empty()),
-            base: "https://mmrandomizer.com".into(),
-            next_request: tokio::sync::Mutex::new(Instant::now()),
-        }
-    }
-
-    fn create_query(&self, config: &Settings, purpose: Purpose) -> Vec<(String, String)> {
+    fn query(&self, purpose: Purpose) -> Vec<(String, String)> {
         let mut query = vec![
-            ("version".into(), config.api_version()),
+            ("version".into(), self.api_version()),
             ("locked".into(), "true".into()),
         ];
         // These are presence flags: encrypt=false would still enable encryption.
@@ -193,233 +92,24 @@ impl ApiClient {
         query
     }
 
-    async fn request(
-        &self,
-        method: Method,
-        path: &str,
-        query: &[(String, String)],
-        body: Option<&serde_json::Value>,
-    ) -> Result<reqwest::Response, Error> {
-        let key = self.key.as_ref().ok_or(Error::MissingKey)?;
-        for attempt in 0..6 {
-            let response = {
-                let mut next = self.next_request.lock().await;
-                sleep_until(*next).await;
-                let mut request = self
-                    .http
-                    .request(method.clone(), format!("{}{path}", self.base))
-                    .query(&[("key", key)])
-                    .query(query)
-                    .timeout(Duration::from_secs(30));
-                if let Some(body) = body {
-                    request = request.json(body);
-                }
-                let response = request.send().await;
-                *next = Instant::now() + Duration::from_millis(600);
-                response
-            };
-            match response {
-                Ok(response)
-                    if response.status() == StatusCode::TOO_MANY_REQUESTS
-                        || response.status() == StatusCode::LOCKED =>
-                {
-                    if attempt == 5 {
-                        return Err(Error::Http {
-                            operation: path.into(),
-                            status: response.status().as_u16(),
-                        });
-                    }
-                    let delay = response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|h| h.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(2_u64.pow(attempt + 1))
-                        .min(120);
-                    sleep(Duration::from_secs(delay)).await;
-                }
-                Ok(response)
-                    if response.status().is_server_error()
-                        && method == Method::GET
-                        && attempt < 5 =>
-                {
-                    sleep(Duration::from_secs(2_u64.pow(attempt + 1))).await
-                }
-                Ok(response) if response.status().is_success() => return Ok(response),
-                Ok(response) => {
-                    return Err(Error::Http {
-                        operation: path.into(),
-                        status: response.status().as_u16(),
-                    });
-                }
-                Err(_) if method == Method::GET && attempt < 5 => {
-                    sleep(Duration::from_secs(2_u64.pow(attempt + 1))).await
-                }
-                Err(error) => return Err(Error::Network(error.without_url())),
-            }
-        }
-        unreachable!()
+    fn body(&self) -> serde_json::Value {
+        let mut settings = self.settings.clone();
+        settings["OutputSettings.GenerateSpoilerLog"] = json!(true);
+        settings
     }
 
-    async fn json(&self, path: &str, id: &str) -> Result<Option<serde_json::Value>, Error> {
-        let response = self
-            .request(Method::GET, path, &[("id".into(), id.into())], None)
-            .await?;
-        if response.status() == StatusCode::NO_CONTENT {
-            return Ok(None);
-        }
-        response
-            .json()
-            .await
-            .map(Some)
-            .map_err(|e| Error::Network(e.without_url()))
+    fn payload(id: &str, details: &serde_json::Value, purpose: Purpose) -> Result<serde_json::Value, Error> {
+        payload(id, details, purpose)
     }
 
-    pub(crate) async fn roll(
-        &self,
-        config: Settings,
-        purpose: Purpose,
-        updates: &mpsc::Sender<racetime_bot::SeedRollUpdate>,
-    ) -> Result<seed::Data, Error> {
-        config.validate().map_err(Error::Invalid)?;
-        // Generate once so all retries use the same secret that we persist with the seed.
-        let seed_page_secret: Option<String> = (purpose == Purpose::AsyncQualifier).then(|| {
-            const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-            let mut rng = rng();
-            (0..9)
-                .map(|_| char::from(ALPHABET[rng.random_range(0..ALPHABET.len())]))
-                .collect()
-        });
-        let mut query = self.create_query(&config, purpose);
-        if let Some(secret) = &seed_page_secret {
-            query.push(("passwordLock".into(), "true".into()));
-            query.push(("seedPageSecret".into(), secret.clone()));
-        }
-        let response = self
-            .request(
-                Method::POST,
-                "/api/v2/seed/create",
-                &query,
-                Some(&config.body()),
-            )
-            .await?;
-        let value: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| Error::Network(e.without_url()))?;
-        let id = seed_id(&value["id"])?;
-        let deadline = Instant::now() + Duration::from_secs(1800);
-        let mut last_position = None;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(Error::Timeout);
-            }
-            let status = self
-                .json("/api/v2/seed/status", &id)
-                .await?
-                .ok_or_else(|| Error::Invalid("empty status response".into()))?;
-            match status["status"].as_u64() {
-                Some(0) => {
-                    let position = status["positionQueue"].as_u64().unwrap_or(0);
-                    if last_position != Some(position) {
-                        let update = if position == 0 {
-                            racetime_bot::SeedRollUpdate::Started
-                        } else {
-                            racetime_bot::SeedRollUpdate::Queued(position)
-                        };
-                        let _ = updates.try_send(update);
-                        last_position = Some(position);
-                    }
-                }
-                Some(1) => {
-                    if let Some(details) = self.json("/api/v2/seed/details", &id).await? {
-                        let mut data = payload(&id, &details, purpose)?;
-                        if let Some(secret) = &seed_page_secret {
-                            data["seed_page_secret"] = json!(secret);
-                        }
-                        return Ok(seed::Data::from_seed_data_only(Some(data), None, false));
-                    }
-                }
-                Some(3) => return Err(Error::Invalid(format!("seed {id} failed to generate"))),
-                _ => return Err(Error::Invalid("unexpected generation status".into())),
-            }
-            sleep(Duration::from_secs(2)).await;
-        }
+    fn is_reusable(data: &serde_json::Value) -> bool {
+        matches!(seed::Files::from_seed_data(data), Some(seed::Files::MmrWeb { .. }))
+            && data["encrypted"] == true && data["locked"] == true
     }
 
-    pub(crate) async fn unlock(&self, id: &str) -> Result<bool, Error> {
-        let response = self
-            .request(
-                Method::POST,
-                "/api/v2/seed/unlock",
-                &[("id".into(), id.into())],
-                None,
-            )
-            .await?;
-        Ok(response.status() != StatusCode::NO_CONTENT)
+    fn client(state: &racetime_bot::GlobalState) -> &ApiClient {
+        &state.mmr_api_client
     }
-
-    /// Uses the existing completion state. Shared/pooled seeds must never be
-    /// unlocked just because one of their runners finished.
-    pub(crate) async fn unlock_finished(&self, pool: &PgPool) -> Result<(), sqlx::Error> {
-        if self.key.is_none() {
-            return Ok(());
-        }
-        let ids: Vec<String> = sqlx::query_scalar(r#"
-            WITH uses AS (
-                SELECT r.seed_data->>'id' AS id,
-                    NOT r.ignored AND e.spoiler_unlock = 'after'
-                    AND CASE WHEN r.async_start1 IS NOT NULL OR r.async_start2 IS NOT NULL OR r.async_start3 IS NOT NULL
-                        THEN r.async_end1 IS NOT NULL AND r.async_end2 IS NOT NULL
-                            AND ((r.team3 IS NULL AND r.p3 IS NULL AND r.async_start3 IS NULL) OR r.async_end3 IS NOT NULL)
-                        ELSE r.end_time IS NOT NULL END AS releasable,
-                    r.seed_data->>'locked' IS DISTINCT FROM 'false' AS locked
-                FROM races r JOIN events e ON e.series=r.series AND e.event=r.event
-                WHERE r.seed_data->>'type'='mmr'
-                UNION ALL
-                SELECT a.seed_data->>'id', e.spoiler_unlock='after' AND a.end_time IS NOT NULL AND a.end_time <= NOW()
-                    AND NOT EXISTS (SELECT 1 FROM async_teams at JOIN teams t ON t.id=at.team
-                        WHERE t.series=a.series AND t.event=a.event AND at.async_id=a.id AND at.requested IS NOT NULL AND at.submitted IS NULL),
-                    a.seed_data->>'locked' IS DISTINCT FROM 'false'
-                FROM asyncs a JOIN events e ON e.series=a.series AND e.event=a.event
-                WHERE a.seed_data->>'type'='mmr'
-                UNION ALL
-                SELECT seed_data->>'id', FALSE, TRUE FROM qualifier_seeds WHERE seed_data->>'type'='mmr'
-            ) SELECT id FROM uses WHERE id IS NOT NULL GROUP BY id HAVING bool_and(COALESCE(releasable, FALSE)) AND bool_or(locked)
-        "#).fetch_all(pool).await?;
-        for id in ids {
-            match self.unlock(&id).await {
-                Ok(true) => {
-                    let mut tx = pool.begin().await?;
-                    for table in ["races", "asyncs"] {
-                        sqlx::query(&format!("UPDATE {table} SET seed_data=jsonb_set(seed_data, '{{locked}}', 'false') WHERE seed_data->>'type'='mmr' AND seed_data->>'id'=$1"))
-                            .bind(&id).execute(&mut *tx).await?;
-                    }
-                    tx.commit().await?;
-                }
-                Ok(false) => (),
-                Err(error) => log::warn!("Could not release MMR spoiler for seed {id}: {error}"),
-            }
-        }
-        Ok(())
-    }
-}
-
-fn seed_id(value: &serde_json::Value) -> Result<String, Error> {
-    let id = match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    };
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        return Err(Error::Invalid("invalid seed ID".into()));
-    }
-    Ok(id)
 }
 
 fn payload(
@@ -429,28 +119,27 @@ fn payload(
 ) -> Result<serde_json::Value, Error> {
     let log = match &details["settingsLog"] {
         serde_json::Value::String(log) => {
-            serde_json::from_str(log).map_err(|_| Error::Invalid("invalid settings log".into()))?
+            serde_json::from_str(log).map_err(|_| Error::Invalid("MMR", "invalid settings log".into()))?
         }
         serde_json::Value::Object(_) => details["settingsLog"].clone(),
         _ => {
-            return Err(Error::Invalid(
-                "missing settings log; check locked spoiler access scopes".into(),
+            return Err(Error::Invalid("MMR", "missing settings log; check locked spoiler access scopes".into(),
             ));
         }
     };
     let hash: Vec<String> = serde_json::from_value(log["Hash"].clone())
-        .map_err(|_| Error::Invalid("missing seed hash".into()))?;
+        .map_err(|_| Error::Invalid("MMR", "missing seed hash".into()))?;
     if hash.is_empty() || hash.iter().any(|s| s.trim().is_empty()) {
-        return Err(Error::Invalid("empty seed hash".into()));
+        return Err(Error::Invalid("MMR", "empty seed hash".into()));
     }
     let version = details["version"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Invalid("missing version".into()))?;
+        .ok_or_else(|| Error::Invalid("MMR", "missing version".into()))?;
     let timestamp = details["creationTimestamp"]
         .as_str()
         .and_then(|s| s.parse::<DateTime<Utc>>().ok())
-        .ok_or_else(|| Error::Invalid("invalid creation timestamp".into()))?;
+        .ok_or_else(|| Error::Invalid("MMR", "invalid creation timestamp".into()))?;
     Ok(
         json!({"type":"mmr", "id":id, "version":version, "gen_time":timestamp, "hash":hash,
         "encrypted":purpose != Purpose::Practice, "locked":true}),
@@ -458,7 +147,7 @@ fn payload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -477,11 +166,11 @@ mod tests {
     }
 
     /// Real HTTP requests against a local server; never contacts MMR.
-    async fn server(
+    pub(crate) async fn server(
         replies: Vec<(u16, String)>,
     ) -> (ApiClient, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = ApiClient::new(reqwest::Client::new(), Some("test-api-secret".into()));
+        let mut client = ApiClient::new(&zsr_web::MMR, reqwest::Client::new(), Some("test-api-secret".into()));
         client.base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
@@ -617,6 +306,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mmr_async_qualifier_sends_and_stores_seed_page_password() {
+        let (client, requests) = server(vec![
+            (200, "{\"id\":123}".into()),
+            (200, "{\"status\":1}".into()),
+            (200, details().to_string()),
+        ])
+        .await;
+        let (tx, _rx) = mpsc::channel(16);
+        let data = client.roll(settings(), Purpose::AsyncQualifier, &tx).await.unwrap().to_seed_data().unwrap();
+        let secret = zsr_web::seed_page_secret(&data).unwrap().unwrap();
+        let requests = requests.await.unwrap();
+        assert!(requests[0].contains("passwordLock=true"));
+        assert!(requests[0].contains(&format!("seedPageSecret={secret}")));
+    }
+
+    #[tokio::test]
     async fn mmr_practice_omits_encryption_and_waits_for_details() {
         let (client, requests) = server(vec![
             (200, "{\"id\":\"321\"}".into()),
@@ -724,7 +429,7 @@ mod tests {
         assert_eq!(data["hash"][0], "future-icon");
         details["settingsLog"] = json!({"Hash":[]});
         assert!(payload("id", &details, Purpose::Competition).is_err());
-        assert!(seed_id(&json!("bad&id=other")).is_err());
+        assert!(!zsr_web::is_valid_seed_id("bad&id=other"));
     }
 
     #[tokio::test]
@@ -797,6 +502,17 @@ mod tests {
             .collect_vec();
         unlocked.sort();
         assert_eq!(unlocked, ["1", "11", "12", "2", "3", "4", "5", "6", "9"]);
+        // A missing seed is asked for twice, then left alone: the third pass must not reach the 200.
+        sqlx::raw_sql(r#"INSERT INTO races (seed_data, end_time) VALUES ('{"type":"mmr","id":"14","locked":true}', NOW())"#)
+            .execute(&pool).await.unwrap();
+        let (client, requests) = server(vec![(404, String::new()), (404, String::new()), (200, String::new())]).await;
+        for _ in 0..3 {
+            client.unlock_finished(&pool).await.unwrap();
+        }
+        let data = sqlx::query_scalar::<_, serde_json::Value>("SELECT seed_data FROM races WHERE seed_data->>'id'='14'").fetch_one(&pool).await.unwrap();
+        assert_eq!(data["unlock_abandoned"], true);
+        assert_eq!(data["locked"], true);
+        requests.abort();
         pool.close().await;
     }
 }

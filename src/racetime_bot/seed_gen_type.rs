@@ -142,7 +142,7 @@ pub(crate) enum SeedGenType {
         /// Full event config from `events.seed_config`.
         config: OwrEventConfig,
     },
-    OoTR,
+    OoTRLegacy,
     TWWR {
         /// Default permalink for the event (used for generic preroll; races may override via draft).
         #[allow(dead_code)]
@@ -151,6 +151,8 @@ pub(crate) enum SeedGenType {
     OotrTriforceBlitz,
     OotrRsl,
     Mmr { config: crate::mmr_web::EventConfig },
+    TwwrWeb { config: crate::twwr_web::EventConfig },
+    OotrWeb { config: crate::ootr_web::EventConfig },
 }
 
 /// Source/method used to produce ALTTPR Door Rando settings.
@@ -260,7 +262,8 @@ impl SeedGenType {
                     None
                 }
             }
-            "ootr" | "ootr_web" => Some(Self::OoTR),
+            "ootr_legacy" => Some(Self::OoTRLegacy),
+            "ootr" => Some(Self::OotrWeb { config: crate::ootr_web::EventConfig::parse(seed_config?).ok()? }),
             "twwr" => {
                 let permalink = seed_config
                     .and_then(|c| c.get("permalink"))
@@ -272,6 +275,7 @@ impl SeedGenType {
             "ootr_tfb" => Some(Self::OotrTriforceBlitz),
             "ootr_rsl" => Some(Self::OotrRsl),
             "mmr" => Some(Self::Mmr { config: crate::mmr_web::EventConfig::parse(seed_config?).ok()? }),
+            "twwr_web" => Some(Self::TwwrWeb { config: crate::twwr_web::EventConfig::parse(seed_config?).ok()? }),
             other => {
                 eprintln!("unknown seed_gen_type: {other}");
                 None
@@ -392,7 +396,7 @@ impl SeedGenType {
                     Some(seed_settings)
                 }
             }
-            Self::Owr { .. } | Self::Mmr { .. } => Some(seed_settings),
+            Self::Owr { .. } | Self::Mmr { .. } | Self::OotrWeb { .. } | Self::TwwrWeb { .. } => Some(seed_settings),
             _ => None,
         }
     }
@@ -423,7 +427,8 @@ impl std::str::FromStr for SeedGenType {
                 default_preset: None,
                 practice_presets: vec![],
             }),
-            "ootr" => Ok(Self::OoTR),
+            "ootr_legacy" => Ok(Self::OoTRLegacy),
+            "ootr" => Err(UnknownSeedGenType), // OoTR requires an event configuration.
             "mmr" => Err(UnknownSeedGenType), // MMR requires an event configuration.
             _ => Err(UnknownSeedGenType),
         }

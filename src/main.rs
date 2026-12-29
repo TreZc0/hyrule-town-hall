@@ -53,8 +53,11 @@ mod legal;
 #[macro_use]
 mod macros;
 mod mmr_web;
+mod twwr_web;
+mod zsr_web;
 mod mw;
 mod notification;
+mod ootr_legacy;
 mod ootr_web;
 mod prelude;
 mod racetime_bot;
@@ -341,7 +344,7 @@ async fn main(Args { port, subcommand }: Args) -> Result<(), Error> {
         let practice_seeds: event::PracticeSeeds = Arc::default();
         let race_import_jobs: cal::RaceImportJobs =
             Arc::new(tokio::sync::RwLock::new(HashMap::default()));
-        let ootr_api_client = Arc::new(ootr_web::ApiClient::new(
+        let ootr_api_client = Arc::new(ootr_legacy::ApiClient::new(
             http_client.clone(),
             config.ootr_api_key.clone(),
             config.ootr_api_key_encryption.clone(),
@@ -386,6 +389,8 @@ async fn main(Args { port, subcommand }: Args) -> Result<(), Error> {
                 seed_metadata,
                 config.avianart_api_key.clone(),
                 config.mmr_api_key.clone(),
+                config.twwr_api_key.clone(),
+                Some(config.ootr_api_key.clone()),
             )
             .await,
         );
@@ -590,6 +595,12 @@ async fn async_race_manager(
                 if let Some(state) = state {
                     if let Err(error) = state.mmr_api_client.unlock_finished(&db_pool).await {
                         log::error!("MMR spoiler release failed: {error}");
+                    }
+                    if let Err(error) = state.twwr_api_client.unlock_finished(&db_pool).await {
+                        log::error!("TWWR spoiler release failed: {error}");
+                    }
+                    if let Err(error) = state.ootr_web_client.unlock_finished(&db_pool).await {
+                        log::error!("OoTR spoiler release failed: {error}");
                     }
                 }
             }

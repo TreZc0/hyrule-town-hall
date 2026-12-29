@@ -169,9 +169,10 @@ fn seed_metadata(seed: &SeedRow) -> RawHtml<String> {
     let data = seed::Data::from_seed_data_only(Some(payload.clone()), None, false);
     let hash = data.file_hash.as_ref().map(|hash| hash.join(" · ")).or_else(|| {
         match data.files() {
-            Some(seed::Files::MmrWeb { hash, .. }) => Some(hash.join(" · ")),
+            Some(seed::Files::MmrWeb { hash, .. } | seed::Files::OotrWeb { hash, .. }) => Some(hash.join(" · ")),
             Some(seed::Files::AvianartSeed { seed_hash: Some(hash), .. }) => Some(hash.join(" · ")),
             Some(seed::Files::TwwrPermalink { seed_hash, .. }) => Some(seed_hash),
+            Some(seed::Files::TwwrWeb { hash, .. }) => Some(hash),
             _ => None,
         }
     });
@@ -194,7 +195,7 @@ fn seed_metadata(seed: &SeedRow) -> RawHtml<String> {
                     code : uuid.or(seed.physical_seed_identity.as_deref()).unwrap_or("Not available");
                 }
                 p { strong : "Seed hash: "; : hash.as_deref().unwrap_or("Not available"); }
-                @if let Some(seed::Files::MmrWeb { seed_page_secret: Some(secret), .. }) = data.files() {
+                @if let Some(seed::Files::MmrWeb { seed_page_secret: Some(secret), .. } | seed::Files::TwwrWeb { seed_page_secret: Some(secret), .. }) = data.files() {
                     details(class = "seed-password") {
                         summary : "Password (click to reveal)";
                         code : secret;

@@ -19,7 +19,7 @@ pub(crate) use {
             Language::{self, *},
         },
         macros::*,
-        ootr_web,
+        ootr_legacy,
         racetime_bot::{self, UnlockSpoilerLog},
         racetime_host, seed,
         series::*,

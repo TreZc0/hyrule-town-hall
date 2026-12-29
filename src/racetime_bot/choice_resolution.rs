@@ -37,6 +37,8 @@ pub(crate) fn config(kind: &SeedGenType) -> Option<&OwrEventConfig> {
             ..
         } => Some(config),
         SeedGenType::Mmr { config } => Some(&config.choices),
+        SeedGenType::TwwrWeb { config } => Some(&config.choices),
+        SeedGenType::OotrWeb { config } => Some(&config.choices),
         _ => None,
     }
 }

@@ -57,8 +57,10 @@ pub(crate) fn validate_seed(kind: Option<&str>, config: Option<&Value>) -> Resul
             }
             Ok(()) // A draft may supply the preset instead of an event default.
         }
-        "ootr" | "ootr_web" | "ootr_tfb" | "ootr_rsl" => Ok(()),
+        "ootr_legacy" | "ootr_tfb" | "ootr_rsl" => Ok(()),
+        "ootr" => crate::ootr_web::EventConfig::parse(config).map(|_| ()),
         "mmr" => crate::mmr_web::EventConfig::parse(config).map(|_| ()),
+        "twwr_web" => crate::twwr_web::EventConfig::parse(config).map(|_| ()),
         _ => Err(format!("Unknown seed generator: {kind}")),
     }
 }
@@ -138,6 +140,12 @@ pub(crate) fn validate_draft(
     } else {
         None
     };
+    if seed_kind == Some("twwr_web") && kind.is_some() {
+        return Err("TWWR Web currently requires fixed settings without a draft.".into());
+    }
+    if seed_kind == Some("ootr") && kind.is_some() {
+        return Err("OoTR currently requires fixed settings without a draft. Use the legacy OoTR generator for drafts.".into());
+    }
     if seed_kind == Some("mmr") && kind.is_some() {
         return Err("MMR currently requires fixed settings without a draft.".into());
     }
@@ -219,6 +227,12 @@ pub(crate) fn validate_seed_policies(
     }
     if !matches!(spoiler, "never" | "after" | "immediately") {
         return Err("Unknown spoiler release policy.".into());
+    }
+    if generator == Some("twwr_web") && spoiler == "immediately" {
+        return Err("TWWR Web seeds must remain locked until the race is complete. Choose Never or After.".into());
+    }
+    if generator == Some("ootr") && spoiler == "immediately" {
+        return Err("OoTR seeds must remain locked until the race is complete. Choose Never or After.".into());
     }
     if generator == Some("mmr") && spoiler == "immediately" {
         return Err("MMR seeds must remain locked until the race is complete. Choose Never or After.".into());

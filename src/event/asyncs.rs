@@ -149,7 +149,7 @@ enum AsyncSeedFormKind {
 
 fn async_seed_form_kind(event: &Data<'_>) -> AsyncSeedFormKind {
     match event.seed_gen_type.as_ref() {
-        Some(SeedGenType::Mmr { .. }) => AsyncSeedFormKind::Mmr,
+        Some(SeedGenType::Mmr { .. } | SeedGenType::OotrWeb { .. } | SeedGenType::TwwrWeb { .. }) => AsyncSeedFormKind::Mmr, // website seeds: no manual entry
         Some(SeedGenType::TWWR { .. }) => AsyncSeedFormKind::Twwr,
         Some(SeedGenType::OotrTriforceBlitz) => AsyncSeedFormKind::TriforceBlitz,
         Some(SeedGenType::Owr { .. } | SeedGenType::AlttprDoorRando { .. }) => {
@@ -525,9 +525,20 @@ pub(super) async fn editor(
                                         @match seed_form_kind {
                                             AsyncSeedFormKind::Mmr => {
                                                 div(class = "async-seed-details") {
-                                                    @if let Some(seed::Files::MmrWeb { id, hash, seed_page_secret }) = row.seed_data.as_ref().and_then(seed::Files::from_seed_data) {
-                                                        a(href = crate::mmr_web::seed_url(&id, seed_page_secret.as_deref()), target = "_blank") : "View seed";
-                                                        span(class = "async-hash") : seed::render_hash_icons(&hash_icons, &hash);
+                                                    @let web_seed = match row.seed_data.as_ref().and_then(seed::Files::from_seed_data) {
+                                                        Some(seed::Files::MmrWeb { id, hash, seed_page_secret }) => Some((&crate::zsr_web::MMR, id, Ok(hash), seed_page_secret)),
+                                                        Some(seed::Files::OotrWeb { id, hash }) => Some((&crate::zsr_web::OOTR, id, Ok(hash), None)),
+                                                        Some(seed::Files::TwwrWeb { id, hash, seed_page_secret }) => Some((&crate::zsr_web::TWWR, id, Err(hash), seed_page_secret)),
+                                                        _ => None,
+                                                    };
+                                                    @if let Some((site, id, hash, seed_page_secret)) = web_seed {
+                                                        a(href = site.seed_url(&id, seed_page_secret.as_deref()), target = "_blank") : "View seed";
+                                                        span(class = "async-hash") {
+                                                            @match hash {
+                                                                Ok(icons) => : seed::render_hash_icons(&hash_icons, &icons);
+                                                                Err(text) => : text;
+                                                            }
+                                                        }
                                                         @if let Some(secret) = seed_page_secret {
                                                             details(class = "seed-password") {
                                                                 summary : "Password (click to reveal)";
@@ -605,7 +616,7 @@ pub(super) async fn editor(
                                             AsyncSeedFormKind::FileStemWebId => {
                                                 div(class = "async-seed-details") {
                                                     @match row.seed_data.as_ref().and_then(seed::Files::from_seed_data) {
-                                                        Some(seed::Files::OotrWeb { id, .. }) => a(href = format!("https://ootrandomizer.com/seed/get?id={id}")) : "View seed";
+                                                        Some(seed::Files::OotrLegacy { id, .. }) => a(href = format!("https://ootrandomizer.com/seed/get?id={id}")) : "View seed";
                                                         Some(seed::Files::MidosHouse { file_stem, .. }) => a(href = format!("{}/seed/{file_stem}.zpfz", base_uri())) : "Download seed";
                                                         _ => { : row.file_stem.as_deref().unwrap_or_default(); : " "; : row.web_id.map(|id| id.to_string()).unwrap_or_default(); }
                                                     }
