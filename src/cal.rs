@@ -3528,6 +3528,43 @@ async fn custom_match_games(
     Ok(races)
 }
 
+fn qualification_fields(
+    errors: &mut Vec<&form::Error<'_>>,
+    ctx: Option<&Context<'_>>,
+    race: Option<&Race>,
+) -> RawHtml<String> {
+    let (checked, number) = match ctx {
+        Some(ctx) => (
+            ctx.field_value("is_qualifier") == Some("on"),
+            ctx.field_value("qualifier_number").map(str::to_owned),
+        ),
+        None => (
+            race.is_some_and(|race| race.is_qualifier),
+            race.and_then(|race| race.qualifier_number).map(|n| n.to_string()),
+        ),
+    };
+    html! {
+        fieldset(class = "race-qualification") {
+            legend : "Qualification";
+            @if race.is_some() {
+                input(type = "hidden", name = "qualification_settings", value = "true");
+            }
+            : form_field("is_qualifier", errors, html! {
+                input(type = "checkbox", id = "is_qualifier", name = "is_qualifier", checked? = checked);
+                : crate::http::setting_label("is_qualifier", "Counts as a qualifier", html! {
+                    p : "Apply qualifier scoring and controls regardless of the phase name.";
+                });
+            });
+            : form_field("qualifier_number", errors, html! {
+                label(for = "qualifier_number") : "Qualifier number";
+                input(type = "number", min = "1", id = "qualifier_number", name = "qualifier_number",
+                    disabled? = !checked, required, value? = number.filter(|_| checked));
+            });
+        }
+        script(src = static_url!("setting-help.js")) {}
+    }
+}
+
 pub(crate) async fn create_race_form(
     mut transaction: Transaction<'_, Postgres>,
     me: Option<User>,
@@ -3673,15 +3710,7 @@ pub(crate) async fn create_race_form(
                         }
                     });
                 }
-                : form_field("is_qualifier", &mut errors, html! {
-                    input(type = "checkbox", name = "is_qualifier", id = "is_qualifier", checked? = ctx.field_value("is_qualifier") == Some("on"));
-                    label(for = "is_qualifier") : "Counts as a qualifier";
-                    label(class = "help") : "Applies qualifier scoring and qualifier controls, independently of the phase name.";
-                });
-                : form_field("qualifier_number", &mut errors, html! {
-                    label(for = "qualifier_number") : "Qualifier number (for qualifier races)";
-                    input(type = "number", min = "1", name = "qualifier_number", value = ctx.field_value("qualifier_number").unwrap_or("1"));
-                });
+                : qualification_fields(&mut errors, Some(&ctx), None);
                 @if phase_round_options.is_empty() {
                     : form_field("phase", &mut errors, html! {
                         label(for = "phase") : "Phase:";
@@ -7171,19 +7200,7 @@ pub(crate) async fn edit_race_form(
             csrf,
             html! {
                 @if is_organizer || is_admin {
-                    fieldset {
-                        legend : "Qualification";
-                        input(type = "hidden", name = "qualification_settings", value = "true");
-                        : form_field("is_qualifier", &mut errors, html! {
-                            input(type = "checkbox", id = "is_qualifier", name = "is_qualifier", checked? = ctx.as_ref().map_or(race.is_qualifier, |ctx| ctx.field_value("is_qualifier") == Some("on")));
-                            label(for = "is_qualifier") : "Counts as a qualifier";
-                            label(class = "help") : "Applies qualifier scoring and qualifier controls independently of the phase name.";
-                        });
-                        : form_field("qualifier_number", &mut errors, html! {
-                            label(for = "qualifier_number") : "Qualifier number";
-                            input(type = "number", min = "1", id = "qualifier_number", name = "qualifier_number", value = ctx.as_ref().and_then(|ctx| ctx.field_value("qualifier_number")).map(str::to_owned).unwrap_or_else(|| race.qualifier_number.unwrap_or(1).to_string()));
-                        });
-                    }
+                    : qualification_fields(&mut errors, ctx.as_ref(), Some(&race));
                 }
                 @if (is_organizer || is_admin) && race.is_custom() {
                     fieldset {
@@ -7208,7 +7225,7 @@ pub(crate) async fn edit_race_form(
                 }
                 @if can_edit_race_room {
                     @match race.schedule {
-                        RaceSchedule::Unscheduled | RaceSchedule::Live { .. } => fieldset {
+                        RaceSchedule::Unscheduled | RaceSchedule::Live { .. } => fieldset(class = "race-live-fields") {
                             legend : "Live race";
                             @if let RaceSchedule::Live { start, .. } = race.schedule {
                                 p {

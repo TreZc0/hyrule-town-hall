@@ -54,6 +54,23 @@ document.querySelectorAll('input[data-utc-ms]').forEach(function(input) {
     input.value = date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
 });
 
+document.querySelectorAll('.race-qualification').forEach(function(section) {
+    const qualifier = section.querySelector('#is_qualifier');
+    const number = section.querySelector('#qualifier_number');
+    let previous = number.value;
+    function syncNumber() {
+        if (!qualifier.checked) {
+            previous = number.value;
+            number.value = '';
+        } else if (number.disabled) {
+            number.value = previous;
+        }
+        number.disabled = !qualifier.checked;
+    }
+    qualifier.addEventListener('change', syncNumber);
+    syncNumber();
+});
+
 // Auto-detect timezone and set it in hidden timezone fields
 document.addEventListener('DOMContentLoaded', function() {
     const timezoneField = document.getElementById('timezone-field');

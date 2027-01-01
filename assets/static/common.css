@@ -579,18 +579,29 @@ article, form {
 .canceled-races > div { overflow-x: auto; }
 .canceled-races table { width: 100%; }
 .canceled-races td:nth-child(2) { min-width: 12rem; text-align: left; }
-.race-seed-fields {
-  margin-block: 1rem;
+.race-qualification, .race-live-fields, .race-seed-fields {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.race-qualification fieldset:not(.error),
+.race-live-fields fieldset:not(.error),
 .race-seed-fields fieldset:not(.error) { border: 0; margin: 0; padding: 0; }
+.race-qualification fieldset { display: inline-block; }
+.race-qualification fieldset:first-of-type { margin-right: 1rem; }
+.race-qualification #qualifier_number { width: 5rem; }
+.race-qualification #qualifier_number:disabled { opacity: 0.45; cursor: not-allowed; }
+.race-live-fields label[for="room"] { display: block; margin-top: 0.75rem; }
+.race-live-fields #room,
+.race-live-fields #start_date,
 .race-seed-fields input[type="text"] {
   display: block;
   width: 100%;
-  max-width: 40rem;
+  max-width: 60rem;
   margin: 0.3rem 0 !important;
 }
+.race-live-fields #start_date { max-width: 18rem; }
+.race-seed-fields { margin-block: 1rem; }
+.race-seed-fields .help { font-size: 0.875rem; margin: 0.5rem 0; }
 .race-hash-inputs {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
