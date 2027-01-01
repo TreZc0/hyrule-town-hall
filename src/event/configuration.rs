@@ -6,6 +6,23 @@ use crate::{
 };
 use serde_json::Value;
 
+pub(super) fn valid_startgg_event_slug(slug: &str) -> bool {
+    lazy_regex::regex_is_match!(r"^[^:?#\s]*/event/[^/?#\s][^?#\s]*$", slug)
+}
+
+pub(super) fn parse_event_url(value: &str) -> Result<Option<url::Url>, &'static str> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let url = url::Url::parse(value).map_err(|_| "Invalid URL format")?;
+    if matches!(url.host_str(), Some("start.gg" | "www.start.gg"))
+        && !valid_startgg_event_slug(url.path())
+    {
+        return Err("Enter a start.gg event URL that includes /event/ followed by the event slug.");
+    }
+    Ok(Some(url))
+}
+
 pub(crate) fn validate_seed(kind: Option<&str>, config: Option<&Value>) -> Result<(), String> {
     let empty = serde_json::json!({});
     let config = config.unwrap_or(&empty);
@@ -346,6 +363,36 @@ mod tests {
         tx.rollback().await.unwrap();
     }
     use super::*;
+
+    #[test]
+    fn startgg_event_url_requires_an_event_in_the_path() {
+        for url in [
+            "https://start.gg/tournament/example",
+            "https://WWW.START.GG/tournament/example/event/",
+            "https://start.gg/tournament/example/event//brackets",
+            "https://start.gg/tournament/example?next=/event/main",
+            "https://start.gg/tournament/example#/event/main",
+        ] {
+            assert!(parse_event_url(url).is_err(), "{url}");
+        }
+        for url in [
+            "https://start.gg/tournament/example/event/main",
+            "https://www.start.gg/tournament/example/event/main?tab=1",
+            "https://challonge.com/example",
+            "https://league.ootrandomizer.com/",
+        ] {
+            assert_eq!(parse_event_url(url).unwrap().unwrap().as_str(), url);
+        }
+        assert_eq!(parse_event_url("").unwrap(), None);
+    }
+
+    #[test]
+    fn startgg_signup_requires_an_event_slug() {
+        assert!(valid_startgg_event_slug("tournament/example/event/main"));
+        assert!(!valid_startgg_event_slug("tournament/example"));
+        assert!(!valid_startgg_event_slug("tournament/example/event/"));
+        assert!(!valid_startgg_event_slug("https://start.gg/tournament/example/event/main"));
+    }
 
     #[test]
     fn invalid_seed_configuration_does_not_silently_choose_another_generator() {

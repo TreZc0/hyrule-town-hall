@@ -6344,6 +6344,21 @@ impl IsNetworkError for AutoImportError {
     }
 }
 
+fn record_startgg_preload(
+    failed: &mut HashSet<(String, bool)>,
+    (event_slug, phase_seeds): (String, bool),
+    result: Result<(), startgg::Error>,
+) -> Result<(), startgg::Error> {
+    if let Err(e) = result {
+        if e.is_network_error() {
+            return Err(e);
+        }
+        log::warn!("skipping start.gg import for slug {event_slug:?}: {e}");
+        failed.insert((event_slug, phase_seeds));
+    }
+    Ok(())
+}
+
 async fn auto_import_races_inner(
     db_pool: PgPool,
     http_client: reqwest::Client,
@@ -6376,8 +6391,10 @@ async fn auto_import_races_inner(
                 .map(|(url, phase_seeds)| (url.path()[1..].to_owned(), phase_seeds))
                 .collect::<HashSet<_>>()
         };
+        let mut failed_preloads = HashSet::new();
         for (event_slug, phase_seeds) in startgg_event_slugs {
-            startgg::preload_event_sets(&http_client, &config, &event_slug, phase_seeds).await?;
+            let result = startgg::preload_event_sets(&http_client, &config, &event_slug, phase_seeds).await;
+            record_startgg_preload(&mut failed_preloads, (event_slug, phase_seeds), result)?;
         }
 
         lock!(race_import_lock = race_import_lock; {
@@ -6506,6 +6523,8 @@ async fn auto_import_races_inner(
                             });
                             transaction = db_pool.begin().await?;
                         },
+                        // Retry failed queries on the next pass, outside the import lock.
+                        MatchSource::StartGG(slug) if failed_preloads.contains(&(slug.to_owned(), event.startgg_bracket_draft_seeding)) => {}
                         MatchSource::StartGG(event_slug) => loop {
                             let import_started_at = Instant::now();
                             match startgg::races_to_import(&mut transaction, &http_client, &config, &event, event_slug, None).await {
@@ -9584,6 +9603,41 @@ fn qualifier_import_fields(ctx: &Context<'_>, id: &str) -> RawHtml<String> {
 #[cfg(test)]
 mod race_import_tests {
     use super::*;
+
+    fn graphql_error(message: &str) -> startgg::Error {
+        startgg::Error::GraphQL(vec![graphql_client::Error {
+            message: message.to_owned(),
+            locations: None,
+            path: None,
+            extensions: None,
+        }])
+    }
+
+    #[test]
+    fn invalid_startgg_slug_only_skips_the_failed_preload() {
+        let mut failed = HashSet::new();
+        record_startgg_preload(
+            &mut failed,
+            ("invalid".to_owned(), false),
+            Err(graphql_error("Invalid event slug")),
+        )
+        .unwrap();
+        record_startgg_preload(&mut failed, ("valid".to_owned(), true), Ok(())).unwrap();
+        assert_eq!(failed, HashSet::from([("invalid".to_owned(), false)]));
+    }
+
+    #[test]
+    fn transient_startgg_preload_errors_still_trigger_backoff() {
+        let mut failed = HashSet::new();
+        let error = record_startgg_preload(
+            &mut failed,
+            ("event".to_owned(), false),
+            Err(graphql_error("An unknown error has occurred")),
+        )
+        .unwrap_err();
+        assert!(error.is_network_error());
+        assert!(failed.is_empty());
+    }
 
     fn discovered_race() -> Race {
         Race {

@@ -5666,8 +5666,8 @@ fn build_requirement_json(
         "startGG" => json!({"type": "startGG", "optional": v.optional}),
         "startGGEventSignup" => {
             let slug = v.event_slug.trim();
-            if slug.is_empty() {
-                errors.push(("event_slug".into(), "Event slug is required.".into()));
+            if !event::configuration::valid_startgg_event_slug(slug) {
+                errors.push(("event_slug".into(), "Enter a start.gg path including /event/, e.g. tournament/example/event/main.".into()));
             }
             let mut obj = json!({"type": "startGGEventSignup", "eventSlug": slug});
             if !v.text.trim().is_empty() {
@@ -5987,7 +5987,9 @@ async fn enter_flow_edit_form(
             html! {
                 : form_field("event_slug", &mut errors, html! {
                     label(for = "event_slug") : "start.gg event slug:";
-                    input(type = "text", id = "event_slug", name = "event_slug", value = ctx.field_value("event_slug").unwrap_or(cur_slug), style = "width: 100%;");
+                    input(type = "text", id = "event_slug", name = "event_slug", required, pattern = r"[^:?#\s]*/event/[^\/?#\s][^?#\s]*",
+                        title = "Enter a start.gg path such as tournament/example/event/main",
+                        value = ctx.field_value("event_slug").unwrap_or(cur_slug), style = "width: 100%;");
                     label(class = "help") : "The URL path portion, e.g. tournament/my-event/event/open-bracket";
                 });
                 : form_field("text", &mut errors, html! {

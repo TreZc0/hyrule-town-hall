@@ -433,6 +433,7 @@ async fn setup_form(
                                 input(type = "url", id = "url", name = "url", value = ctx.field_value("url").unwrap_or(
                                     &event.url.as_ref().map(|u| u.to_string()).unwrap_or_default()
                                 ));
+                                label(class = "help") : "For start.gg, use the event link, e.g. https://www.start.gg/tournament/example/event/main";
                             });
                             : form_field("challonge_community", &mut errors, html! {
                                 : help::label("challonge_community", "Challonge Community");
@@ -788,6 +789,7 @@ async fn setup_form(
         html! {
             : header;
             : content;
+            script(src = static_url!("startgg-event-url.js")) {}
             script(src = static_url!("round-modes.js")) {}
             script(src = static_url!("qualifier-score-config.js")) {}
             script(src = static_url!("setting-help.js")) {}
@@ -975,21 +977,12 @@ pub(crate) async fn post(
             };
 
             // Parse URLs
-            let url = if let Some(url_str) = &value.url {
-                if !url_str.is_empty() {
-                    match url_str.parse::<Url>() {
-                        Ok(u) => Some(u),
-                        Err(_) => {
-                            form.context
-                                .push_error(form::Error::validation("Invalid URL format"));
-                            None
-                        }
-                    }
-                } else {
+            let url = match event::configuration::parse_event_url(value.url.as_deref().unwrap_or_default()) {
+                Ok(url) => url,
+                Err(error) => {
+                    form.context.push_error(form::Error::validation(error).with_name("url"));
                     None
                 }
-            } else {
-                None
             };
 
             let video_url = if let Some(video_url_str) = &value.video_url {
@@ -2011,6 +2004,15 @@ pub(crate) async fn update_enter_flow(
             // Parse enter_flow JSON and validate against Flow struct
             let enter_flow_json = if !value.enter_flow_json.trim().is_empty() {
                 match serde_json::from_str::<enter::Flow>(&value.enter_flow_json) {
+                    Ok(parsed) if parsed.iter_requirements().any(|req| matches!(
+                        req, enter::Requirement::StartGGEventSignup { event_slug, .. }
+                            if !event::configuration::valid_startgg_event_slug(event_slug)
+                    )) => {
+                        form.context.push_error(form::Error::validation(
+                            "Each start.gg eventSlug must include /event/ and the event slug, e.g. tournament/example/event/main.",
+                        ).with_name("enter_flow_json"));
+                        None
+                    }
                     Ok(parsed) if super::stream_delay::StreamDelayChoice::scheduled_for_flow(&parsed)
                         .is_some_and(|choice| choice.conflicts_with_seed(event_data.seed_gen_type.as_ref())) => {
                         form.context.push_error(form::Error::validation(
