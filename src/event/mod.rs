@@ -812,7 +812,21 @@ impl<'a> Data<'a> {
             .collect())
     }
 
-    async fn is_organizer(
+    pub(crate) async fn can_manage_races(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        user: &User,
+    ) -> Result<bool, DataError> {
+        if user.is_global_admin() || self.is_organizer(transaction, user).await? {
+            return Ok(true);
+        }
+        let Some(game) = self.game(transaction).await? else {
+            return Ok(false);
+        };
+        Ok(game.is_admin(transaction, user).await?)
+    }
+
+    pub(crate) async fn is_organizer(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         user: &User,
@@ -1592,15 +1606,22 @@ pub(crate) async fn races(
     let header = data
         .header(&mut transaction, me.as_ref(), Tab::Races, false)
         .await?;
-    let (mut past_races, ongoing_and_upcoming_races) =
-        Race::for_event(&mut transaction, http_client, &data)
+    let (mut canceled, active): (Vec<_>, Vec<_>) =
+        Race::all_for_event(&mut transaction, http_client, &data)
             .await?
             .into_iter()
-            .partition::<Vec<_>, _>(|race| race.is_ended());
+            .partition(|race| race.ignored);
+    let (mut past_races, ongoing_and_upcoming_races) =
+        active.into_iter().partition::<Vec<_>, _>(Race::is_ended);
+    let show_canceled = if let Some(user) = me.as_ref().filter(|_| !canceled.is_empty()) {
+        data.can_manage_races(&mut transaction, user).await?
+    } else {
+        false
+    };
     past_races.reverse();
     let any_races_ongoing_or_upcoming = !ongoing_and_upcoming_races.is_empty();
     let (can_create, show_restream_consent, can_edit) = if let Some(ref me) = me {
-        let is_organizer = data.organizers(&mut transaction).await?.contains(me);
+        let is_organizer = data.is_organizer(&mut transaction, me).await?;
         let can_create = (is_organizer || me.is_global_admin())
             && match data.match_source() {
                 MatchSource::League => false,
@@ -1672,8 +1693,11 @@ pub(crate) async fn races(
                 : cal::race_table(&mut transaction, Some(&*discord_ctx.read().await), http_client, &uri, Some(&data), cal::RaceTableOptions { show_multistreams: true, can_edit, show_restream_consent, import_ctx: None, concluded_asyncs: &[] }, &ongoing_and_upcoming_races, None, None).await?;
             }
         }
+        @if show_canceled {
+            : cal::canceled_races(&mut transaction, &uri, &data, &mut canceled).await?;
+        }
         @if !past_races.is_empty() || !concluded_asyncs.is_empty() {
-            @if any_races_ongoing_or_upcoming {
+            @if any_races_ongoing_or_upcoming || show_canceled {
                 h2 : "Past races";
             }
             : cal::race_table(&mut transaction, Some(&*discord_ctx.read().await), http_client, &uri, Some(&data), cal::RaceTableOptions { show_multistreams: false, can_edit, show_restream_consent: false, import_ctx: None, concluded_asyncs: &concluded_asyncs }, &past_races, me.as_ref(), None).await?;

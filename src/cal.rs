@@ -34,6 +34,7 @@ mod async_visibility_tests;
 #[cfg(test)]
 mod custom_mode_tests;
 pub(crate) mod detail;
+mod race_seed;
 mod scheduling_order;
 mod vods;
 
@@ -1341,6 +1342,16 @@ impl Race {
         http_client: &reqwest::Client,
         event: &event::Data<'_>,
     ) -> Result<Vec<Self>, Error> {
+        let mut races = Self::all_for_event(transaction, http_client, event).await?;
+        races.retain(|race| !race.ignored || race.is_ended());
+        Ok(races)
+    }
+
+    pub(crate) async fn all_for_event(
+        transaction: &mut Transaction<'_, Postgres>,
+        http_client: &reqwest::Client,
+        event: &event::Data<'_>,
+    ) -> Result<Vec<Self>, Error> {
         let mut races = Vec::default();
         for id in sqlx::query_scalar!(
             r#"SELECT id AS "id: Id<Races>" FROM races WHERE series = $1 AND event = $2"#,
@@ -1352,7 +1363,6 @@ impl Race {
         {
             races.push(Self::from_id(&mut *transaction, http_client, id).await?);
         }
-        races.retain(|race| !race.ignored || race.is_ended());
         races.sort_unstable();
         Ok(races)
     }
@@ -4341,6 +4351,96 @@ pub(crate) async fn create_race_post(
     })
 }
 
+pub(crate) async fn canceled_races(
+    transaction: &mut Transaction<'_, Postgres>,
+    uri: &Origin<'_>,
+    event: &event::Data<'_>,
+    races: &mut [Race],
+) -> Result<RawHtml<String>, event::Error> {
+    let game_id = event.game(transaction).await?.map_or(1, |game| game.id);
+    let start = |race: &Race| match race.schedule {
+        RaceSchedule::Live { start, .. } => Some(start),
+        RaceSchedule::Async { start1, start2, start3, .. } => {
+            [start1, start2, start3].into_iter().flatten().min()
+        }
+        RaceSchedule::Unscheduled => None,
+    };
+    races.sort_by_key(|race| Reverse(start(race)));
+    Ok(html! {
+        details(class = "canceled-races") {
+            summary : format!("Canceled races ({})", races.len());
+            div {
+                table {
+                    thead {
+                        tr {
+                            th : "Scheduled";
+                            th : "Race";
+                            th : "Live room";
+                            th : "Seed & hash";
+                            th : "Actions";
+                        }
+                    }
+                    tbody {
+                        @for race in races {
+                            tr {
+                                td {
+                                    @if let Some(time) = start(race) {
+                                        : format_datetime(time, DateTimeFormat { long: false, running_text: false });
+                                    } else {
+                                        : "Unscheduled";
+                                    }
+                                }
+                                td {
+                                    @if let Some(title) = race.custom_game_title() {
+                                        : title;
+                                    } else {
+                                        : race.phase.as_deref().unwrap_or("");
+                                        : " ";
+                                        : race.round.as_deref().unwrap_or("");
+                                        @if let Some(game) = race.game {
+                                            : format!(" (Game {game})");
+                                        }
+                                        br;
+                                        @match &race.entrants {
+                                            Entrants::Named(name) => : name;
+                                            Entrants::Open => : "Open";
+                                            Entrants::Count { total, .. } => : format!("{total} entrants");
+                                            Entrants::Many(teams) => : format!("{} entrants", teams.len());
+                                            Entrants::Two(_) | Entrants::Three(_) => {
+                                                @for (index, entrant) in detail::entrants(race).iter().enumerate() {
+                                                    @if index > 0 { : " vs "; }
+                                                    : entrant.to_html_with_optional_discord(transaction, None, None, false).await?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                td {
+                                    @if let RaceSchedule::Live { room: Some(room), .. } = &race.schedule {
+                                        a(href = room.as_str()) : "Room";
+                                    } else {
+                                        : "—";
+                                    }
+                                }
+                                td {
+                                    @if race.show_seed(transaction).await? && (race.seed.files().is_some() || race.seed.file_hash.is_some()) {
+                                        : seed::table_cell(Utc::now(), &race.seed, seed::TableLinks::SeedOnly, None, transaction, game_id, None).await?;
+                                    } else {
+                                        : "—";
+                                    }
+                                }
+                                td {
+                                    a(class = "clean_button", href = uri!(edit_race(race.series, &race.event, race.id, Some(uri)))) : "Edit";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 pub(crate) struct RaceTableOptions<'a> {
     pub(crate) show_multistreams: bool,
     pub(crate) can_edit: bool,
@@ -4428,7 +4528,14 @@ pub(crate) async fn race_table(
         false
     };
     let root_table = event.is_none();
-    let has_buttons = !root_table && (options.can_edit || user.is_some_and(User::is_global_admin));
+    let can_manage_races = match (event, user) {
+        (Some(event), Some(user)) if options.import_ctx.is_none() => {
+            event.can_manage_races(transaction, user).await?
+        }
+        _ => false,
+    };
+    let has_buttons = !root_table
+        && (options.can_edit || can_manage_races || user.is_some_and(User::is_global_admin));
     let now = Utc::now();
     let displayed_race_ids = races
         .iter()
@@ -5065,7 +5172,7 @@ pub(crate) async fn race_table(
                                 @if let Some(user) = user {
                                     @let is_admin = user.is_global_admin();
                                     @let is_organizer = event_permissions.get(&(race.series, race.event.clone())).is_some_and(|access| access.is_organizer);
-                                    @if is_admin || is_organizer {
+                                    @if can_manage_races || is_admin || is_organizer {
                                         a(class = "clean_button", href = uri!(crate::cal::edit_race(race.series, &race.event, race.id, Some(uri)))) : "Edit";
                                     } else if options.can_edit {
                                         @match race.schedule {
@@ -6927,6 +7034,7 @@ pub(crate) async fn edit_race_form(
     csrf: Option<&CsrfToken>,
     event: event::Data<'_>,
     race: Race,
+    can_manage: bool,
     redirect_to: Option<Origin<'_>>,
     ctx: Option<Context<'_>>,
 ) -> Result<RawHtml<String>, event::Error> {
@@ -6937,16 +7045,14 @@ pub(crate) async fn edit_race_form(
         .await?
         .ok_or(PageError::AdminUserData(0))?;
 
-    // Check if user is an organizer for start date editing
-    let is_organizer = if let Some(ref me) = me {
-        event.organizers(&mut transaction).await?.contains(me)
+    let is_organizer = if let Some(me) = &me {
+        event.is_organizer(&mut transaction, me).await?
     } else {
         false
     };
-    let is_admin = me.as_ref().map_or(false, |me| {
-        User::GLOBAL_ADMIN_USER_IDS.contains(&u64::from(me.id))
-    });
-    let can_edit_race_room = is_organizer || is_admin;
+    let is_admin = me.as_ref().is_some_and(User::is_global_admin);
+    let can_edit_race_room = is_organizer || is_admin
+        || (can_manage && !matches!(race.schedule, RaceSchedule::Async { .. }));
     let companion_primary_restream = if let Some(primary_id) =
         race.companion_primary_id(&mut transaction).await?
     {
@@ -6961,7 +7067,7 @@ pub(crate) async fn edit_race_form(
     } else {
         None
     };
-    let companion_options = if can_edit_race_room
+    let companion_options = if (is_organizer || is_admin)
         && matches!(race.schedule, RaceSchedule::Live { .. })
     {
         let start = match race.schedule {
@@ -7083,15 +7189,29 @@ pub(crate) async fn edit_race_form(
                 }
                 @if can_edit_race_room {
                     @match race.schedule {
-                        RaceSchedule::Unscheduled => {}
-                        RaceSchedule::Live { ref room, .. } => : form_field("room", &mut errors, html! {
-                            label(for = "room") : "racetime.gg room:";
-                            input(type = "text", name = "room", value? = if let Some(ref ctx) = ctx {
-                                ctx.field_value("room").map(|room| room.to_string())
-                            } else {
-                                room.as_ref().map(|room| room.to_string())
+                        RaceSchedule::Unscheduled | RaceSchedule::Live { .. } => fieldset {
+                            legend : "Live race";
+                            @if let RaceSchedule::Live { start, .. } = race.schedule {
+                                p {
+                                    : "Current start: ";
+                                    : format_datetime(start, DateTimeFormat { long: true, running_text: false });
+                                }
+                            }
+                            : form_field("start_date", &mut errors, html! {
+                                label(for = "start_date") : "Start date (YYYY-MM-DD HH:MM in your timezone)";
+                                input(type = "text", name = "start_date", id = "start_date", value? = ctx.as_ref().and_then(|ctx| ctx.field_value("start_date")));
+                                small : " Leave blank to keep the current schedule.";
                             });
-                        });
+                            input(type = "hidden", name = "timezone", id = "timezone-field", value? = me.as_ref().and_then(|me| me.timezone).map(|tz| tz.name()));
+                            : form_field("room", &mut errors, html! {
+                                label(for = "room") : "racetime.gg room";
+                                @let current = match &race.schedule {
+                                    RaceSchedule::Live { room: Some(room), .. } => room.as_str(),
+                                    _ => "",
+                                };
+                                input(type = "url", id = "room", name = "room", value = ctx.as_ref().and_then(|ctx| ctx.field_value("room")).unwrap_or(current));
+                            });
+                        }
                         RaceSchedule::Async { ref room1, ref room2, ref room3, .. } => {
                             : form_field("async_room1", &mut errors, html! {
                                 label(for = "async_room1") : "racetime.gg room (team A):";
@@ -7115,7 +7235,7 @@ pub(crate) async fn edit_race_form(
                                     input(type = "text", name = "async_room3", value? = if let Some(ref ctx) = ctx {
                                         ctx.field_value("async_room3").map(|room| room.to_string())
                                     } else {
-                                        room2.as_ref().map(|room| room.to_string())
+                                        room3.as_ref().map(|room| room.to_string())
                                     });
                                 });
                             }
@@ -7239,22 +7359,26 @@ pub(crate) async fn edit_race_form(
                     }
                 }
 
-                @if is_organizer || is_admin {
-                    // Race management section
+                @if can_manage {
+                    : race_seed::fields(&mut transaction, &event, &race, ctx.as_ref(), &mut errors).await?;
                     fieldset {
                         legend : "Race management";
-                        p(style = "font-size: 0.9em; color: #666; margin-bottom: 1em;") : "To postpone a race, use /reset-race with schedule:True in its scheduling thread, or /schedule-remove to just remove the scheduling. Only mark a race as canceled here if it will not take place at all.";
-                        : form_field("is_canceled", &mut errors, html! {
-                            input(type = "checkbox", id = "is_canceled", name = "is_canceled", checked? = if let Some(ref ctx) = ctx {
-                                ctx.field_value("is_canceled").map_or(false, |value| value == "on")
-                            } else {
-                                race.ignored
+                        @if race.ignored {
+                            : form_field("restore", &mut errors, html! {
+                                input(type = "checkbox", id = "restore", name = "restore", checked? = ctx.as_ref().and_then(|ctx| ctx.field_value("restore")) == Some("on"));
+                                label(for = "restore") : "Restore race";
+                                p(class = "help") : "Leave unchecked to save changes and keep this race canceled.";
                             });
-                            label(for = "is_canceled") : "Cancel race permanently";
-                        });
+                        } else {
+                            : form_field("is_canceled", &mut errors, html! {
+                                input(type = "checkbox", id = "is_canceled", name = "is_canceled", checked? = ctx.as_ref().and_then(|ctx| ctx.field_value("is_canceled")) == Some("on"));
+                                label(for = "is_canceled") : "Cancel race";
+                                p(class = "help") : "To postpone a race, use /reset-race with schedule:True or /schedule-remove in its scheduling thread.";
+                            });
+                        }
                     }
                 }
-                @if can_edit_race_room && matches!(race.schedule, RaceSchedule::Live { .. }) {
+                @if (is_organizer || is_admin) && matches!(race.schedule, RaceSchedule::Live { .. }) {
                     fieldset {
                         legend : "Shared race room";
                         p(class = "help") : "Use this when two scheduled 1v1 races should be run in one racetime.gg room for restream coverage. This race becomes the primary race: its start time drives the shared room opening and is shown as the synced time on the companion race.";
@@ -7397,95 +7521,62 @@ pub(crate) async fn edit_race_form(
             }
         }
         @if let Some(ref me) = me {
-            @if is_organizer || is_admin {
-                fieldset {
-                    legend : "Race Schedule";
-                    @match race.schedule {
-                        RaceSchedule::Unscheduled => {
-                            p : "Not yet scheduled";
-                            : form_field("start_date", &mut errors, html! {
-                                label(for = "start_date") : "Start date (YYYY-MM-DD HH:MM in your timezone):";
-                                input(type = "text", name = "start_date", value? = if let Some(ref ctx) = ctx {
-                                    ctx.field_value("start_date").map(|date| date.to_string())
-                                } else {
-                                    Some(String::new())
-                                });
-                                small : "input in your local time (name of timezone)";
-                            });
-                            input(type = "hidden", name = "timezone", id = "timezone-field", value? = me.timezone.map(|timezone| timezone.name()));
-                        }
-                        RaceSchedule::Live { start, end, room: _ } => {
+            @if can_edit_race_room {
+                @if let RaceSchedule::Async { start1, start2, start3, .. } = race.schedule {
+                    fieldset {
+                        legend : "Race Schedule";
+                        @if let Some(start1) = start1 {
                             p {
-                                : "Current start: ";
-                                : format_datetime(start, DateTimeFormat { long: true, running_text: false });
+                                : "Current start (team A): ";
+                                : format_datetime(start1, DateTimeFormat { long: true, running_text: false });
                             }
-                            : form_field("start_date", &mut errors, html! {
-                                label(for = "start_date") : "New start date (YYYY-MM-DD HH:MM in your timezone):";
-                                input(type = "text", name = "start_date", data_utc_ms = start.timestamp_millis().to_string(), value? = if let Some(ref ctx) = ctx {
-                                    ctx.field_value("start_date").map(|date| date.to_string())
-                                } else {
-                                    None::<String>
-                                });
-                                small : "Leave empty to keep current time";
-                            });
-                            input(type = "hidden", name = "timezone", id = "timezone-field", value? = me.timezone.map(|timezone| timezone.name()));
-
+                        } else {
+                            p : "Team A not yet started";
                         }
-                        RaceSchedule::Async { start1, start2, start3, end1, end2, end3, room1: _, room2: _, room3: _ } => {
-                            @if let Some(start1) = start1 {
+                        : form_field("async_start1_date", &mut errors, html! {
+                            label(for = "async_start1_date") : "New start (team A) (YYYY-MM-DD HH:MM in your timezone):";
+                            input(type = "text", name = "async_start1_date", data_utc_ms? = start1.map(|s| s.timestamp_millis().to_string()), value? = if let Some(ref ctx) = ctx {
+                                ctx.field_value("async_start1_date").map(|date| date.to_string())
+                            } else {
+                                None::<String>
+                            });
+                            small : "input in your local time (name of timezone)";
+                        });
+                        @if let Some(start2) = start2 {
+                            p {
+                                : "Current start (team B): ";
+                                : format_datetime(start2, DateTimeFormat { long: true, running_text: false });
+                            }
+                        } else {
+                            p : "Team B not yet started";
+                        }
+                        : form_field("async_start2_date", &mut errors, html! {
+                            label(for = "async_start2_date") : "New start (team B) (YYYY-MM-DD HH:MM in your timezone):";
+                            input(type = "text", name = "async_start2_date", data_utc_ms? = start2.map(|s| s.timestamp_millis().to_string()), value? = if let Some(ref ctx) = ctx {
+                                ctx.field_value("async_start2_date").map(|date| date.to_string())
+                            } else {
+                                None::<String>
+                            });
+                            small : "input in your local time (name of timezone)";
+                        });
+                        @if let Entrants::Three(_) = race.entrants {
+                            @if let Some(start3) = start3 {
                                 p {
-                                    : "Current start (team A): ";
-                                    : format_datetime(start1, DateTimeFormat { long: true, running_text: false });
+                                    : "Current start (team C): ";
+                                    : format_datetime(start3, DateTimeFormat { long: true, running_text: false });
                                 }
                             } else {
-                                p : "Team A not yet started";
+                                p : "Team C not yet started";
                             }
-                            : form_field("async_start1_date", &mut errors, html! {
-                                label(for = "async_start1_date") : "New start (team A) (YYYY-MM-DD HH:MM in your timezone):";
-                                input(type = "text", name = "async_start1_date", data_utc_ms? = start1.map(|s| s.timestamp_millis().to_string()), value? = if let Some(ref ctx) = ctx {
-                                    ctx.field_value("async_start1_date").map(|date| date.to_string())
+                            : form_field("async_start3_date", &mut errors, html! {
+                                label(for = "async_start3_date") : "New start (team C) (YYYY-MM-DD HH:MM in your timezone):";
+                                input(type = "text", name = "async_start3_date", data_utc_ms? = start3.map(|s| s.timestamp_millis().to_string()), value? = if let Some(ref ctx) = ctx {
+                                    ctx.field_value("async_start3_date").map(|date| date.to_string())
                                 } else {
                                     None::<String>
                                 });
                                 small : "input in your local time (name of timezone)";
                             });
-                            @if let Some(start2) = start2 {
-                                p {
-                                    : "Current start (team B): ";
-                                    : format_datetime(start2, DateTimeFormat { long: true, running_text: false });
-                                }
-                            } else {
-                                p : "Team B not yet started";
-                            }
-                            : form_field("async_start2_date", &mut errors, html! {
-                                label(for = "async_start2_date") : "New start (team B) (YYYY-MM-DD HH:MM in your timezone):";
-                                input(type = "text", name = "async_start2_date", data_utc_ms? = start2.map(|s| s.timestamp_millis().to_string()), value? = if let Some(ref ctx) = ctx {
-                                    ctx.field_value("async_start2_date").map(|date| date.to_string())
-                                } else {
-                                    None::<String>
-                                });
-                                small : "input in your local time (name of timezone)";
-                            });
-                            @if let Entrants::Three(_) = race.entrants {
-                                @if let Some(start3) = start3 {
-                                    p {
-                                        : "Current start (team C): ";
-                                        : format_datetime(start3, DateTimeFormat { long: true, running_text: false });
-                                    }
-                                } else {
-                                    p : "Team C not yet started";
-                                }
-                                : form_field("async_start3_date", &mut errors, html! {
-                                    label(for = "async_start3_date") : "New start (team C) (YYYY-MM-DD HH:MM in your timezone):";
-                                    input(type = "text", name = "async_start3_date", data_utc_ms? = start3.map(|s| s.timestamp_millis().to_string()), value? = if let Some(ref ctx) = ctx {
-                                        ctx.field_value("async_start3_date").map(|date| date.to_string())
-                                    } else {
-                                        None::<String>
-                                    });
-                                    small : "input in your local time (name of timezone)";
-                                });
-                            }
-
                         }
                     }
                 }
@@ -7721,6 +7812,14 @@ pub(crate) async fn edit_race(
             edit_race(race.series, race.event, id, redirect_to)
         ))));
     }
+    let can_manage = if let Some(me) = &me {
+        event.can_manage_races(&mut transaction, me).await?
+    } else {
+        false
+    };
+    if race.ignored && !can_manage {
+        return Err(StatusOrError::Status(Status::Forbidden));
+    }
     Ok(RedirectOrContent::Content(
         edit_race_form(
             transaction,
@@ -7730,6 +7829,7 @@ pub(crate) async fn edit_race(
             csrf.as_ref(),
             event,
             race,
+            can_manage,
             redirect_to,
             None,
         )
@@ -7755,6 +7855,10 @@ pub(crate) struct EditRaceForm {
     restreamers: HashMap<Language, String>,
     #[field(default = false)]
     is_canceled: bool,
+    restore: bool,
+    seed_reference: Option<String>,
+    seed_icons: Vec<String>,
+    seed_hash: Option<String>,
     #[field(default = String::new())]
     start_date: String,
     #[field(default = String::new())]
@@ -7807,21 +7911,26 @@ pub(crate) async fn edit_race_post(
     let mut form = form.into_inner();
     form.verify(&csrf);
     if race.series != event.series || race.event != event.event {
-        form.context.push_error(form::Error::validation(
-            "This race is not part of this event.",
-        ));
+        return Err(StatusOrError::Status(Status::NotFound));
     }
     let is_admin = me.is_global_admin();
-    let is_organizer = event.organizers(&mut transaction).await?.contains(&me);
-    if !is_admin
-        && !me.is_archivist
-        && !is_organizer
-        && !event.is_restream_coordinator(&mut transaction, &me).await?
+    let is_organizer = event.is_organizer(&mut transaction, &me).await?;
+    let can_manage = event.can_manage_races(&mut transaction, &me).await?;
+    if !can_manage
+        && (race.ignored
+            || (!me.is_archivist && !event.is_restream_coordinator(&mut transaction, &me).await?))
     {
-        form.context.push_error(form::Error::validation("You must be an organizer, restream coordinator, or archivist to edit this race. If you would like to be a restream coordinator for this event, please contact the organizers. If you would like to become an archivist, please contact TreZ on Discord."));
+        return Err(StatusOrError::Status(Status::Forbidden));
     }
     Ok(if let Some(ref value) = form.value {
-        let can_edit_race_room = is_organizer || is_admin;
+        let can_edit_race_room = is_organizer || is_admin
+            || (can_manage && !matches!(race.schedule, RaceSchedule::Async { .. }));
+        if !can_manage
+            && (value.restore || value.is_canceled || value.seed_reference.is_some()
+                || value.seed_hash.is_some() || !value.seed_icons.is_empty())
+        {
+            return Err(StatusOrError::Status(Status::Forbidden));
+        }
         if value.qualification_settings {
             if !is_organizer && !is_admin {
                 form.context.push_error(
@@ -7969,7 +8078,7 @@ pub(crate) async fn edit_race_post(
         let mut new_async_start2_date = None;
         let mut new_async_start3_date = None;
 
-        if is_organizer || is_admin {
+        if can_edit_race_room {
             // Parse live race start date
             if !value.start_date.is_empty() {
                 if let Ok(naive_datetime) =
@@ -8146,26 +8255,14 @@ pub(crate) async fn edit_race_post(
         let mut valid_room_urls = HashMap::new();
         if can_edit_race_room {
             match race.schedule {
-                RaceSchedule::Unscheduled => {
-                    if !value.room.is_empty() {
-                        form.context.push_error(form::Error::validation("The race room can't be added yet because the race isn't scheduled.").with_name("room"));
-                    }
-                    if !value.async_room1.is_empty() {
-                        form.context.push_error(form::Error::validation("The race room can't be added yet because the race isn't scheduled.").with_name("async_room1"));
-                    }
-                    if !value.async_room2.is_empty() {
-                        form.context.push_error(form::Error::validation("The race room can't be added yet because the race isn't scheduled.").with_name("async_room2"));
-                    }
-                    if !value.async_room3.is_empty() {
-                        form.context.push_error(form::Error::validation("The race room can't be added yet because the race isn't scheduled.").with_name("async_room3"));
-                    }
-                }
-                RaceSchedule::Live { .. } => {
-                    if !value.room.is_empty() {
+                RaceSchedule::Unscheduled | RaceSchedule::Live { .. } => {
+                    if matches!(race.schedule, RaceSchedule::Unscheduled) && new_start_date.is_none() && !value.room.is_empty() {
+                        form.context.push_error(form::Error::validation("Enter a start date to add a live race room.").with_name("start_date"));
+                    } else if !value.room.is_empty() {
                         match Url::parse(&value.room) {
                             Ok(room) => {
                                 if let Some(host) = room.host_str() {
-                                    if host == racetime_host() {
+                                    if host == racetime_host() && room.scheme() == "https" {
                                         valid_room_urls.insert("room", room);
                                     } else {
                                         form.context.push_error(
@@ -8318,6 +8415,9 @@ pub(crate) async fn edit_race_post(
         let mut web_gen_time = None;
         let mut file_stem = None;
         for (field_name, room) in valid_room_urls {
+            if old_room_urls.contains(&room) || form.context.errors().next().is_some() {
+                continue;
+            }
             if let Some(row) = sqlx::query!(
                 r#"SELECT
                 file_stem,
@@ -8610,13 +8710,18 @@ pub(crate) async fn edit_race_post(
                 }
             }
         }
-        if (is_organizer || is_admin)
+        if can_edit_race_room
             && !matches!(race.schedule, RaceSchedule::Async { .. })
             && let Some(start) = new_start_date
             && !matches!(race.schedule, RaceSchedule::Live { start: old_start, .. } if old_start == start)
             && let Some(error) = race.live_schedule_order_error(&mut transaction, start).await?
         {
             form.context.push_error(form::Error::validation(error).with_name("start_date"));
+        }
+        if can_manage && form.context.errors().next().is_none()
+            && let Err(error) = race_seed::apply(&event, &mut race.seed, value)
+        {
+            form.context.push_error(form::Error::validation(error).with_name("seed_reference"));
         }
         if form.context.errors().next().is_some() {
             RedirectOrContent::Content(
@@ -8628,6 +8733,7 @@ pub(crate) async fn edit_race_post(
                     csrf.as_ref(),
                     event,
                     race,
+                    can_manage,
                     redirect_to,
                     Some(form.context),
                 )
@@ -8639,15 +8745,14 @@ pub(crate) async fn edit_race_post(
                 _ => None,
             };
 
-            // Update race schedule with new start dates if organizer or global admin
-            if is_organizer || is_admin {
+            if can_edit_race_room {
                 match &mut race.schedule {
                     RaceSchedule::Unscheduled => {
                         if let Some(new_start) = new_start_date {
                             race.schedule = RaceSchedule::Live {
                                 start: new_start,
                                 end: None,
-                                room: None,
+                                room: (!value.room.is_empty()).then(|| Url::parse(&value.room).expect("validated")),
                             };
                             race.schedule_updated_at = Some(Utc::now());
                         }
@@ -8699,8 +8804,8 @@ pub(crate) async fn edit_race_post(
             race.last_edited_by = Some(me.id);
             race.last_edited_at = Some(Utc::now());
             let was_ignored = race.ignored;
-            if is_organizer || is_admin {
-                race.ignored = value.is_canceled;
+            if can_manage {
+                race.ignored = value.is_canceled || (was_ignored && !value.restore);
             }
             let original_custom_title = race.custom_title.clone();
             if (is_organizer || is_admin) && race.is_custom() {
@@ -8727,10 +8832,13 @@ pub(crate) async fn edit_race_post(
                     .collect();
                 race.restreamers = restreamers;
             }
-            if let Some(file_hash) = file_hash {
-                race.seed.file_hash = Some(file_hash);
+            // Room discovery only fills missing data. Explicit corrections take precedence.
+            if race.seed.seed_data.is_none() && race.seed.file_hash.is_none() {
+                race.seed.file_hash = file_hash;
             }
-            if let (Some(id), Some(gen_time), Some(file_stem)) = (web_id, web_gen_time, file_stem) {
+            if race.seed.seed_data.is_none()
+                && let (Some(id), Some(gen_time), Some(file_stem)) = (web_id, web_gen_time, file_stem)
+            {
                 race.seed.seed_data = Some(
                     seed::Files::OotrLegacy {
                         id,
@@ -9092,8 +9200,10 @@ pub(crate) async fn edit_race_post(
 
             let new_companion_race_id = race.companion_race_id;
             transaction.commit().await?;
-            for room in &manually_added_room_urls {
-                notify_racetime_bot_of_manual_room(global_state, room).await;
+            if !race.ignored {
+                for room in &manually_added_room_urls {
+                    notify_racetime_bot_of_manual_room(global_state, room).await;
+                }
             }
             if old_companion_race_id != new_companion_race_id {
                 if let Err(e) = notify_companion_race_change(
@@ -9158,6 +9268,7 @@ pub(crate) async fn edit_race_post(
                 csrf.as_ref(),
                 event,
                 race,
+                can_manage,
                 redirect_to,
                 Some(form.context),
             )
@@ -9314,6 +9425,12 @@ pub(crate) async fn add_file_hash(
             add_file_hash(race.series, race.event, id)
         ))));
     }
+    if race.ignored {
+        let user = me.as_ref().ok_or(StatusOrError::Status(Status::Forbidden))?;
+        if !event.can_manage_races(&mut transaction, user).await? {
+            return Err(StatusOrError::Status(Status::Forbidden));
+        }
+    }
     Ok(RedirectOrContent::Content(
         add_file_hash_form(
             transaction,
@@ -9359,12 +9476,10 @@ pub(crate) async fn add_file_hash_post(
     let mut form = form.into_inner();
     form.verify(&csrf);
     if race.series != event.series || race.event != event.event {
-        form.context.push_error(form::Error::validation(
-            "This race is not part of this event.",
-        ));
+        return Err(StatusOrError::Status(Status::NotFound));
     }
-    if !me.is_archivist && !event.organizers(&mut transaction).await?.contains(&me) {
-        form.context.push_error(form::Error::validation("You must be an organizer or archivist to edit this race. If you would like to become an archivist, please contact TreZ on Discord."));
+    if (race.ignored || !me.is_archivist) && !event.can_manage_races(&mut transaction, &me).await? {
+        return Err(StatusOrError::Status(Status::Forbidden));
     }
     Ok(if let Some(ref value) = form.value {
         let hash1 = if !value.hash1.is_empty() {

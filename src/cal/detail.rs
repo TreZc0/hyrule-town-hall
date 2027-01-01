@@ -1,6 +1,6 @@
 use super::*;
 
-fn entrants(race: &Race) -> Vec<Entrant> {
+pub(super) fn entrants(race: &Race) -> Vec<Entrant> {
     match &race.entrants {
         Entrants::Two(entrants) => entrants.to_vec(),
         Entrants::Three(entrants) => entrants.to_vec(),
