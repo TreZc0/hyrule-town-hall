@@ -1342,7 +1342,6 @@ mod tests {
             config.startgg.clone(),
             Arc::clone(&ootr),
             discord.clone(),
-            Arc::default(),
             Arc::clone(&metadata),
             None,
             None,

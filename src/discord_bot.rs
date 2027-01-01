@@ -3,7 +3,7 @@ use {
         async_race::{self, Error as AsyncRaceError},
         config::ConfigRaceTime,
         prelude::*,
-        racetime_bot::{CleanShutdown, GlobalState},
+        racetime_bot::GlobalState,
         speedgaming_export, volunteer_requests,
     },
     serenity::all::{
@@ -686,8 +686,7 @@ async fn apply_live_schedule(
             new_room_lock,
             racetime_host,
             racetime_config,
-            clean_shutdown,
-            extra_room_senders,
+            global_state,
         ) = {
             let data = ctx.data.read().await;
             (
@@ -703,12 +702,8 @@ async fn apply_live_schedule(
                 data.get::<ConfigRaceTime>()
                     .expect("racetime.gg config missing from Discord context")
                     .clone(),
-                data.get::<CleanShutdown>()
-                    .expect("clean shutdown state missing from Discord context")
-                    .clone(),
                 data.get::<GlobalState>()
                     .expect("global state missing from Discord context")
-                    .extra_room_senders
                     .clone(),
             )
         };
@@ -723,7 +718,7 @@ async fn apply_live_schedule(
             .begin()
             .await?;
         lock!(new_room_lock = new_room_lock; {
-            if let Some((_, msg, _notification_channel)) = racetime_bot::create_room(&mut transaction, ctx, &racetime_host, &racetime_config.client_id, &racetime_config.client_secret, &http_client, clean_shutdown, &extra_room_senders, &cal_event, &event).await? {
+            if let Some((_, msg, _notification_channel)) = racetime_bot::create_room(&mut transaction, ctx, &racetime_host, &racetime_config.client_id, &racetime_config.client_secret, &http_client, &global_state, &cal_event, &event).await? {
                 if let Some(channel) = event.discord_race_room_channel {
                     if let Err(e) = channel.say(ctx, &msg).await {
                         eprintln!("Failed to post race message to Discord race room channel: {}", e);
@@ -2198,7 +2193,6 @@ pub(crate) fn configure_builder(
     http_client: reqwest::Client,
     config: Config,
     new_room_lock: Arc<Mutex<()>>,
-    clean_shutdown: Arc<Mutex<CleanShutdown>>,
     shutdown: rocket::Shutdown,
 ) -> serenity_utils::Builder {
     discord_builder
@@ -2215,7 +2209,6 @@ pub(crate) fn configure_builder(
         .data::<ChallongeApiKey>(config.challonge_api_key.clone())
         .data::<NewRoomLock>(new_room_lock)
         .data::<PendingAsyncVod>(Arc::new(tokio::sync::Mutex::new(HashMap::new())))
-        .data::<CleanShutdown>(clean_shutdown)
         .on_ready(|ctx, _| Box::pin(async move {
             let pool = ctx.data.read().await.get::<DbPool>().expect("database connection pool missing from Discord context").clone();
             if let Err(error) = mmr_hash::sync(ctx, &pool).await {
@@ -3374,14 +3367,13 @@ pub(crate) fn configure_builder(
 
                             let cal_event = cal::Event { race, kind: cal::EventKind::Normal };
 
-                            let (new_room_lock, racetime_host, racetime_config, clean_shutdown, extra_room_senders) = {
+                            let (new_room_lock, racetime_host, racetime_config, global_state) = {
                                 let data = ctx.data.read().await;
                                 (
                                     data.get::<NewRoomLock>().expect("new room lock missing from Discord context").clone(),
                                     data.get::<RacetimeHost>().expect("racetime.gg host missing from Discord context").clone(),
                                     data.get::<ConfigRaceTime>().expect("racetime.gg config missing from Discord context").clone(),
-                                    data.get::<CleanShutdown>().expect("clean shutdown state missing from Discord context").clone(),
-                                    data.get::<GlobalState>().expect("global state missing from Discord context").extra_room_senders.clone(),
+                                    data.get::<GlobalState>().expect("global state missing from Discord context").clone(),
                                 )
                             };
 
@@ -3410,8 +3402,7 @@ pub(crate) fn configure_builder(
                                         &racetime_config.client_id,
                                         &racetime_config.client_secret,
                                         &http_client,
-                                        clean_shutdown,
-                                        &extra_room_senders,
+                                        &global_state,
                                         &cal_event,
                                         &event,
                                     ).await? {
@@ -3723,20 +3714,19 @@ pub(crate) fn configure_builder(
                                             let cal_event = cal::Event { race, kind };
                                             let room_open_lead_time = cal_event.room_open_lead_time(&mut transaction, &event).await?;
                                             if start - Utc::now() <= room_open_lead_time {
-                                                let (http_client, new_room_lock, racetime_host, racetime_config, clean_shutdown, extra_room_senders) = {
+                                                let (http_client, new_room_lock, racetime_host, racetime_config, global_state) = {
                                                     let data = ctx.data.read().await;
                                                     (
                                                         data.get::<HttpClient>().expect("HTTP client missing from Discord context").clone(),
                                                         data.get::<NewRoomLock>().expect("new room lock missing from Discord context").clone(),
                                                         data.get::<RacetimeHost>().expect("racetime.gg host missing from Discord context").clone(),
                                                         data.get::<ConfigRaceTime>().expect("racetime.gg config missing from Discord context").clone(),
-                                                        data.get::<CleanShutdown>().expect("clean shutdown state missing from Discord context").clone(),
-                                                        data.get::<GlobalState>().expect("global state missing from Discord context").extra_room_senders.clone(),
+                                                        data.get::<GlobalState>().expect("global state missing from Discord context").clone(),
                                                     )
                                                 };
                                                 lock!(new_room_lock = new_room_lock; {
                                                     let mut private_room_message = None;
-                                                    let should_post_regular_response = if let Some((is_room_url, mut msg, _notification_channel)) = racetime_bot::create_room(&mut transaction, ctx, &racetime_host, &racetime_config.client_id, &racetime_config.client_secret, &http_client, clean_shutdown, &extra_room_senders, &cal_event, &event).await? {
+                                                    let should_post_regular_response = if let Some((is_room_url, mut msg, _notification_channel)) = racetime_bot::create_room(&mut transaction, ctx, &racetime_host, &racetime_config.client_id, &racetime_config.client_secret, &http_client, &global_state, &cal_event, &event).await? {
                                                         if is_room_url && cal_event.is_private_async_part() {
                                                             msg = match cal_event.race.entrants {
                                                                 Entrants::Two(_) => format!("unlisted room for first async half: {msg}"),

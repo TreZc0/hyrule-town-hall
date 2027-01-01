@@ -1,4 +1,3 @@
-pub(crate) use mhstatus::EventKind;
 use {
     crate::id::RoleBindings,
     crate::{
@@ -26,6 +25,14 @@ use {
     },
     sqlx::types::Json,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum EventKind {
+    Normal,
+    Async1,
+    Async2,
+    Async3,
+}
 
 #[cfg(test)]
 mod room_opening_tests;

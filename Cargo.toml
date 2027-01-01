@@ -46,7 +46,7 @@ either = "1"
 enum-iterator = "2"
 env_logger = "0.11"
 futures = "0.3"
-gix = { version = "0.80", features = ["blocking-http-transport-reqwest"] }
+gix = { version = "0.91", features = ["blocking-http-transport-reqwest"] }
 #graphql_client = "0.11" # workaround for https://github.com/smashgg/developer-portal/issues/171 — see also https://github.com/graphql-rust/graphql-client/pull/437
 graphql_client = { git = "https://github.com/fenhl/graphql-client", branch = "skip-default-scalars" }
 hyper = "1.4.1"
@@ -60,7 +60,6 @@ kuchiki = "0.8"
 lazy-regex = "3"
 log = "0.4"
 log-lock = { git = "https://github.com/fenhl/log-lock" }
-mhstatus = { git = "https://github.com/midoshouse/status.midos.house" }
 mimalloc = "0.1"
 noisy_float = "0.2"
 nonempty-collections = "1"
@@ -85,7 +84,6 @@ serde_with = { version = "3", features = ["json"] }
 serde_yml = "0.0.12"
 serenity = { version = "0.12.5", default-features = false, features = ["client", "gateway", "model", "rustls_backend", "temp_cache"] }
 serenity-utils = { git = "https://github.com/fenhl/serenity-utils" }
-smart-default = "0.7.1"
 sqlx = { version = "0.8.3", default-features = false, features = ["chrono", "json", "macros", "postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid"] }
 tempfile = "3.20.0"
 thiserror = "2"

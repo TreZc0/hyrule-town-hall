@@ -15,7 +15,6 @@ use {
     },
     kuchiki::{NodeRef, traits::TendrilSink as _},
     lazy_regex::regex_captures,
-    mhstatus::OpenRoom,
     ootr_utils as rando,
     ootr_utils::spoiler::OcarinaNote,
     racetime::{
@@ -26,7 +25,6 @@ use {
     reqwest::StatusCode,
     semver::Version,
     serenity::all::{CreateAllowedMentions, CreateMessage},
-    smart_default::SmartDefault,
     std::{
         io::prelude::*,
         process::Stdio,
@@ -678,33 +676,6 @@ impl seed_gen_type::SeedGenType {
     }
 }
 
-#[derive(Clone)]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) enum CleanShutdownUpdate {
-    RoomOpened(OpenRoom),
-    RoomClosed(OpenRoom),
-    Empty,
-}
-
-#[derive(SmartDefault)]
-pub(crate) struct CleanShutdown {
-    pub(crate) requested: bool,
-    pub(crate) block_new: bool,
-    pub(crate) open_rooms: HashSet<OpenRoom>,
-    #[default(broadcast::Sender::new(128))]
-    pub(crate) updates: broadcast::Sender<CleanShutdownUpdate>,
-}
-
-impl CleanShutdown {
-    fn should_handle_new(&self) -> bool {
-        !self.requested || !self.block_new && !self.open_rooms.is_empty()
-    }
-}
-
-impl TypeMapKey for CleanShutdown {
-    type Value = Arc<Mutex<CleanShutdown>>;
-}
-
 #[derive(Default, Clone)]
 pub(crate) struct SeedMetadata {
     pub(crate) locked_spoiler_log_path: Option<String>,
@@ -735,8 +706,8 @@ pub(crate) struct GlobalState {
     startgg_token: String,
     ootr_api_client: Arc<ootr_legacy::ApiClient>,
     pub(crate) discord_ctx: RwFuture<DiscordCtx>,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    clean_shutdown: Arc<Mutex<CleanShutdown>>,
+    active_racetime_rooms: Mutex<HashSet<String>>,
+    active_discord_races: Arc<Mutex<HashSet<(Id<Races>, cal::EventKind)>>>,
     seed_metadata: Arc<RwLock<HashMap<String, SeedMetadata>>>,
     pub(crate) extra_room_senders: Arc<RwLock<HashMap<String, mpsc::Sender<String>>>>,
     restream_team_members: Arc<RwLock<HashMap<String, (Instant, HashSet<String>)>>>,
@@ -818,7 +789,6 @@ impl GlobalState {
         startgg_token: String,
         ootr_api_client: Arc<ootr_legacy::ApiClient>,
         discord_ctx: RwFuture<DiscordCtx>,
-        clean_shutdown: Arc<Mutex<CleanShutdown>>,
         seed_metadata: Arc<RwLock<HashMap<String, SeedMetadata>>>,
         avianart_api_key: Option<String>,
         mmr_api_key: Option<String>,
@@ -843,7 +813,8 @@ impl GlobalState {
             startgg_token,
             ootr_api_client,
             discord_ctx,
-            clean_shutdown,
+            active_racetime_rooms: Mutex::default(),
+            active_discord_races: Arc::default(),
             seed_metadata,
             avianart_api_key,
             mmr_api_client,
@@ -2490,11 +2461,7 @@ pub(crate) enum RollError {
     #[error(transparent)]
     Dir(#[from] rando::DirError),
     #[error(transparent)]
-    GitCheckout(#[from] gix::clone::checkout::main_worktree::Error),
-    #[error(transparent)]
-    GitClone(#[from] gix::clone::Error),
-    #[error(transparent)]
-    GitCloneFetch(#[from] gix::clone::fetch::Error),
+    Git(#[from] gix::Error),
     #[error(transparent)]
     GitValidateRefName(#[from] gix::validate::reference::name::Error),
     #[error(transparent)]
@@ -4912,21 +4879,10 @@ impl Handler {
             if let RaceStatusValue::Finished | RaceStatusValue::Cancelled = race_data.status.value {
                 return false;
             }
-            lock!(clean_shutdown = global_state.clean_shutdown; {
-                if !clean_shutdown.should_handle_new() {
-                    unlock!();
-                    return false
-                }
-                let room = OpenRoom::RaceTime {
-                    room_url: race_data.url.clone(),
-                    public: !race_data.unlisted,
-                };
-                if clean_shutdown.open_rooms.contains(&room) {
-                    // A handler started by this or a previous bot instance is still active.
-                    unlock!();
-                    return false
-                }
-            });
+            // A handler from a previous bot instance may still be active.
+            if lock!(rooms = global_state.active_racetime_rooms; rooms.contains(&race_data.url)) {
+                return false;
+            }
         }
         true
     }
@@ -6345,53 +6301,31 @@ impl RaceHandler<GlobalState> for Handler {
         join_handle: tokio::task::JoinHandle<Result<(), racetime::bot::HandleError<Error>>>,
     ) -> Result<(), Error> {
         let race_data = ArcRwLock::from(race_data);
-        let room = lock!(@read data = race_data; OpenRoom::RaceTime {
-            room_url: data.url.clone(),
-            public: !data.unlisted,
-        });
-        let should_start = lock!(clean_shutdown = global_state.clean_shutdown; {
-            if clean_shutdown.should_handle_new() && clean_shutdown.open_rooms.insert(room.clone()) {
-                clean_shutdown.updates.send(CleanShutdownUpdate::RoomOpened(room)).allow_unreceived();
-                true
-            } else {
-                false
-            }
-        });
+        let room_url = lock!(@read data = race_data; data.url.clone());
+        let should_start = lock!(rooms = global_state.active_racetime_rooms; rooms.insert(room_url.clone()));
         if !should_start {
             join_handle.abort();
             return Ok(());
         }
         tokio::spawn(async move {
-            lock!(@read data = race_data; println!("race handler for https://{}{} started", racetime_host(), data.url));
+            println!("race handler for https://{}{} started", racetime_host(), room_url);
             let res = join_handle.await;
-            lock!(@read data = race_data; {
-                lock!(clean_shutdown = global_state.clean_shutdown; {
-                    let room = OpenRoom::RaceTime {
-                        room_url: data.url.clone(),
-                        public: !data.unlisted,
-                    };
-                    assert!(clean_shutdown.open_rooms.remove(&room));
-                    clean_shutdown.updates.send(CleanShutdownUpdate::RoomClosed(room)).allow_unreceived();
-                    if clean_shutdown.open_rooms.is_empty() {
-                        clean_shutdown.updates.send(CleanShutdownUpdate::Empty).allow_unreceived();
-                    }
-                });
-                match res {
-                    Ok(Ok(())) => println!("race handler for https://{}{} stopped", racetime_host(), data.url),
-                    Ok(Err(e)) => {
-                        eprintln!("race handler for https://{}{} errored: {e}", racetime_host(), data.url);
-                        if let Environment::Production = Environment::default() {
-                            log::error!("race handler for https://{}{} errored: {e}", racetime_host(), data.url);
-                        }
-                    }
-                    Err(_) => {
-                        eprintln!("race handler for https://{}{} panicked", racetime_host(), data.url);
-                        if let Environment::Production = Environment::default() {
-                            log::error!("race handler for https://{}{} panicked", racetime_host(), data.url);
-                        }
+            lock!(rooms = global_state.active_racetime_rooms; assert!(rooms.remove(&room_url)));
+            match res {
+                Ok(Ok(())) => println!("race handler for https://{}{} stopped", racetime_host(), room_url),
+                Ok(Err(e)) => {
+                    eprintln!("race handler for https://{}{} errored: {e}", racetime_host(), room_url);
+                    if let Environment::Production = Environment::default() {
+                        log::error!("race handler for https://{}{} errored: {e}", racetime_host(), room_url);
                     }
                 }
-            });
+                Err(_) => {
+                    eprintln!("race handler for https://{}{} panicked", racetime_host(), room_url);
+                    if let Environment::Production = Environment::default() {
+                        log::error!("race handler for https://{}{} panicked", racetime_host(), room_url);
+                    }
+                }
+            }
         });
         Ok(())
     }
@@ -8412,8 +8346,7 @@ pub(crate) async fn create_room(
     _client_id: &str,
     _client_secret: &str,
     http_client: &reqwest::Client,
-    clean_shutdown: Arc<Mutex<CleanShutdown>>,
-    extra_room_senders: &Arc<RwLock<HashMap<String, mpsc::Sender<String>>>>,
+    global_state: &GlobalState,
     cal_event: &cal::Event,
     event: &event::Data<'static>,
 ) -> Result<Option<(bool, String, Option<PgSnowflake<ChannelId>>)>, Error> {
@@ -8711,7 +8644,7 @@ pub(crate) async fn create_room(
                     // rather than waiting for the next 5-second poll tick. new_room_lock (held
                     // by the caller) ensures Handler::new() won't run until after the
                     // transaction commits, so this is safe to send before the commit.
-                    lock!(@read senders = extra_room_senders; {
+                    lock!(@read senders = global_state.extra_room_senders; {
                         if let Some(sender) = senders.get(&category_slug) {
                             match sender.try_send(race_slug.clone()) {
                                 Ok(()) => {}
@@ -8738,45 +8671,32 @@ pub(crate) async fn create_room(
             }
         }
         RaceHandleMode::Discord => {
-            let task_clean_shutdown = clean_shutdown.clone();
-            lock!(clean_shutdown = clean_shutdown; {
-                if clean_shutdown.should_handle_new() {
-                    let room = OpenRoom::Discord { id: cal_event.race.id.into(), kind: cal_event.kind };
-                    if !clean_shutdown.open_rooms.insert(room.clone()) {
-                        unlock!();
-                        return Ok(None)
-                    }
-                    clean_shutdown.updates.send(CleanShutdownUpdate::RoomOpened(room)).allow_unreceived();
-                    let discord_ctx = discord_ctx.clone();
-                    let cal_event = cal_event.clone();
-                    let event = event.clone();
-                    tokio::spawn(async move {
-                        println!("Discord race handler started");
-                        let res = tokio::spawn(crate::discord_bot::handle_race(discord_ctx, cal_event.clone(), event)).await;
-                        lock!(clean_shutdown = task_clean_shutdown; {
-                            let room = OpenRoom::Discord { id: cal_event.race.id.into(), kind: cal_event.kind };
-                            assert!(clean_shutdown.open_rooms.remove(&room));
-                            clean_shutdown.updates.send(CleanShutdownUpdate::RoomClosed(room)).allow_unreceived();
-                            if clean_shutdown.open_rooms.is_empty() {
-                                clean_shutdown.updates.send(CleanShutdownUpdate::Empty).allow_unreceived();
-                            }
-                        });
-                        match res {
-                            Ok(Ok(())) => println!("Discord race handler stopped"),
-                            Ok(Err(e)) => {
-                                eprintln!("Discord race handler errored: {e} ({e:?})");
-                                if let Environment::Production = Environment::default() {
-                                    log::error!("Discord race handler errored: {e} ({e:?})");
-                                }
-                            }
-                            Err(_) => {
-                                eprintln!("Discord race handler panicked");
-                                if let Environment::Production = Environment::default() {
-                                    log::error!("Discord race handler panicked");
-                                }
-                            }
+            let active_races = global_state.active_discord_races.clone();
+            let key = (cal_event.race.id, cal_event.kind);
+            if !lock!(races = active_races; races.insert(key)) {
+                return Ok(None);
+            }
+            let discord_ctx = discord_ctx.clone();
+            let cal_event = cal_event.clone();
+            let event = event.clone();
+            tokio::spawn(async move {
+                println!("Discord race handler started");
+                let res = tokio::spawn(crate::discord_bot::handle_race(discord_ctx, cal_event, event)).await;
+                lock!(races = active_races; assert!(races.remove(&key)));
+                match res {
+                    Ok(Ok(())) => println!("Discord race handler stopped"),
+                    Ok(Err(e)) => {
+                        eprintln!("Discord race handler errored: {e} ({e:?})");
+                        if let Environment::Production = Environment::default() {
+                            log::error!("Discord race handler errored: {e} ({e:?})");
                         }
-                    });
+                    }
+                    Err(_) => {
+                        eprintln!("Discord race handler panicked");
+                        if let Environment::Production = Environment::default() {
+                            log::error!("Discord race handler panicked");
+                        }
+                    }
                 }
             });
             Err("remember to send your video to an organizer once you're done") //TODO “please check your direct messages” for private async parts, “will be handled here in the match thread” for public async parts
@@ -9376,7 +9296,7 @@ async fn create_rooms(
                         let mut transaction = global_state.db_pool.begin().await?;
                         let event = cal_event.race.event(&mut transaction).await?;
                         let result = lock!(new_room_lock = global_state.new_room_lock; {
-                            let result = create_room(&mut transaction, &*global_state.discord_ctx.read().await, &global_state.host_info, &global_state.racetime_config.client_id, &global_state.racetime_config.client_secret, &global_state.http_client, global_state.clean_shutdown.clone(), &global_state.extra_room_senders, &cal_event, &event).await?;
+                            let result = create_room(&mut transaction, &*global_state.discord_ctx.read().await, &global_state.host_info, &global_state.racetime_config.client_id, &global_state.racetime_config.client_secret, &global_state.http_client, &global_state, &cal_event, &event).await?;
 
                             if let Some((is_room_url, mut msg, notification_channel)) = result {
                                 // Add warning if draft is incomplete

@@ -16,12 +16,8 @@ use {
 #[cfg(unix)]
 use {
     crate::{racetime_bot::SeedRollUpdate, unix_socket::ClientMessage as Subcommand},
-    mhstatus::PrepareStopUpdate,
     openssl as _, // `vendored` feature required to fix release build
-    tokio::{
-        io::{AsyncWriteExt as _, stdout},
-        net::UnixStream,
-    },
+    tokio::net::UnixStream,
 };
 
 mod admin;
@@ -217,31 +213,6 @@ async fn main(Args { port, subcommand }: Args) -> Result<(), Error> {
                 u8::read(&mut sock).await?;
             }
             #[cfg(unix)]
-            Subcommand::PrepareStop {
-                async_proto: false, ..
-            } => {
-                while let Some(update) = Option::<PrepareStopUpdate>::read(&mut sock).await? {
-                    println!(
-                        "{} preparing to stop HTH: {update}",
-                        Utc::now().format("%Y-%m-%d %H:%M:%S")
-                    );
-                }
-                println!(
-                    "{} preparing to stop HTH: done",
-                    Utc::now().format("%Y-%m-%d %H:%M:%S")
-                );
-            }
-            #[cfg(unix)]
-            Subcommand::PrepareStop {
-                async_proto: true, ..
-            } => {
-                let mut stdout = stdout();
-                while let Some(update) = Option::<PrepareStopUpdate>::read(&mut sock).await? {
-                    update.write(&mut stdout).await?;
-                    stdout.flush().await?;
-                }
-            }
-            #[cfg(unix)]
             Subcommand::Roll { .. } | Subcommand::RollRsl { .. } | Subcommand::Seed { .. } => {
                 while let Some(update) = Option::<SeedRollUpdate>::read(&mut sock).await? {
                     println!("{} {update:#?}", Utc::now().format("%Y-%m-%d %H:%M:%S"));
@@ -367,7 +338,6 @@ async fn main(Args { port, subcommand }: Args) -> Result<(), Error> {
         .await?;
         let new_room_lock = Arc::default();
         let race_import_lock = Arc::default();
-        let clean_shutdown = Arc::default();
         // Create a default racetime config for fallback (will be overridden by database-driven credentials)
         let racetime_config = config::ConfigRaceTime {
             client_id: String::new(),
@@ -385,7 +355,6 @@ async fn main(Args { port, subcommand }: Args) -> Result<(), Error> {
                 config.startgg.clone(),
                 ootr_api_client,
                 discord_builder.ctx_fut.clone(),
-                Arc::clone(&clean_shutdown),
                 seed_metadata,
                 config.avianart_api_key.clone(),
                 config.mmr_api_key.clone(),
@@ -407,12 +376,10 @@ async fn main(Args { port, subcommand }: Args) -> Result<(), Error> {
             http_client.clone(),
             config.clone(),
             Arc::clone(&new_room_lock),
-            Arc::clone(&clean_shutdown),
             rocket.shutdown(),
         );
         #[cfg(unix)]
-        let unix_listener =
-            unix_socket::listen(rocket.shutdown(), clean_shutdown, global_state.clone());
+        let unix_listener = unix_socket::listen(rocket.shutdown(), global_state.clone());
         let racetime_task = tokio::spawn(racetime_bot::main(
             config.clone(),
             rocket.shutdown(),

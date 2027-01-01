@@ -97,7 +97,7 @@ pub(crate) use {
         io,
         process::Command,
         select,
-        sync::{broadcast, mpsc},
+        sync::mpsc,
         time::{Instant, sleep, sleep_until},
     },
     tokio_util::io::StreamReader,

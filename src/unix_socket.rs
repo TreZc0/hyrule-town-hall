@@ -3,12 +3,10 @@ use {
         discord_bot::{Element, MULTIWORLD_GUILD},
         prelude::*,
         racetime_bot::{
-            CleanShutdownUpdate, PrerollMode, RollError, SeedCommandParseResult, SeedRollUpdate,
-            VersionedBranch, seed_gen_type::SeedGenType,
+            PrerollMode, RollError, SeedCommandParseResult, SeedRollUpdate, VersionedBranch, seed_gen_type::SeedGenType,
         },
     },
     async_proto::{ReadError, ReadErrorKind},
-    mhstatus::PrepareStopUpdate,
     serde_json::Value as Json,
     tokio::net::UnixListener,
 };
@@ -29,12 +27,6 @@ fn json_arg(arg: &str) -> serde_json::Result<Json> {
 pub(crate) enum ClientMessage {
     CleanupRoles {
         guild_id: GuildId,
-    },
-    PrepareStop {
-        #[clap(long)]
-        no_new_rooms: bool,
-        #[clap(long)]
-        async_proto: bool,
     },
     Roll {
         version: ootr_utils::Version,
@@ -75,7 +67,6 @@ pub(crate) enum ClientMessage {
 
 pub(crate) async fn listen(
     mut shutdown: rocket::Shutdown,
-    clean_shutdown: Arc<Mutex<racetime_bot::CleanShutdown>>,
     global_state: Arc<racetime_bot::GlobalState>,
 ) -> wheel::Result<()> {
     let path = path();
@@ -86,7 +77,6 @@ pub(crate) async fn listen(
             () = &mut shutdown => break,
             res = listener.accept() => {
                 let (mut sock, _) = res.at_unknown()?;
-                let clean_shutdown = clean_shutdown.clone();
                 let global_state = global_state.clone();
                 tokio::spawn(async move {
                     loop {
@@ -112,39 +102,6 @@ pub(crate) async fn listen(
                                 }
                                 transaction.commit().await.expect("error cleaning up Discord roles");
                                 0u8.write(&mut sock).await.expect("error writing to UNIX socket");
-                            }
-                            Ok(ClientMessage::PrepareStop { no_new_rooms, async_proto: _ }) => {
-                                Some(PrepareStopUpdate::AcquiringMutex).write(&mut sock).await.expect("error writing to UNIX socket");
-                                let mut notifier = lock!(clean_shutdown = clean_shutdown; {
-                                    clean_shutdown.requested = true;
-                                    if no_new_rooms { clean_shutdown.block_new = true }
-                                    if clean_shutdown.open_rooms.is_empty() {
-                                        broadcast::channel(1).1
-                                    } else {
-                                        Some(PrepareStopUpdate::WaitingForRooms(clean_shutdown.open_rooms.clone())).write(&mut sock).await.expect("error writing to UNIX socket");
-                                        clean_shutdown.updates.subscribe()
-                                    }
-                                });
-                                loop {
-                                    match notifier.recv().await {
-                                        Ok(CleanShutdownUpdate::RoomOpened(room)) => Some(PrepareStopUpdate::RoomOpened(room)).write(&mut sock).await.expect("error writing to UNIX socket"),
-                                        Ok(CleanShutdownUpdate::RoomClosed(room)) => Some(PrepareStopUpdate::RoomClosed(room)).write(&mut sock).await.expect("error writing to UNIX socket"),
-                                        Ok(CleanShutdownUpdate::Empty) => break,
-                                        Err(broadcast::error::RecvError::Closed) => break,
-                                        Err(broadcast::error::RecvError::Lagged(_)) => notifier = lock!(clean_shutdown = clean_shutdown; {
-                                            clean_shutdown.requested = true;
-                                            if no_new_rooms { clean_shutdown.block_new = true }
-                                            if clean_shutdown.open_rooms.is_empty() {
-                                                broadcast::channel(1).1
-                                            } else {
-                                                Some(PrepareStopUpdate::WaitingForRooms(clean_shutdown.open_rooms.clone())).write(&mut sock).await.expect("error writing to UNIX socket");
-                                                clean_shutdown.updates.subscribe()
-                                            }
-                                        }),
-                                    }
-                                }
-                                None::<PrepareStopUpdate>.write(&mut sock).await.expect("error writing to UNIX socket");
-                                break
                             }
                             Ok(ClientMessage::Roll { version, settings, spoiler_log }) => if let Json::Object(settings) = settings {
                                 let mut rx = global_state.clone().roll_seed(PrerollMode::Medium, true, None, VersionedBranch::Pinned { version }, settings, if spoiler_log { UnlockSpoilerLog::Now } else { UnlockSpoilerLog::Never });

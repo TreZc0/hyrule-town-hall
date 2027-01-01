@@ -109,15 +109,7 @@ pub(crate) enum VersionedPreset {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ScriptPathError {
     #[error(transparent)]
-    GitConnect(#[from] gix::remote::connect::Error),
-    #[error(transparent)]
-    GitFetch(#[from] gix::remote::fetch::Error),
-    #[error(transparent)]
-    GitFindRemote(#[from] gix::remote::find::for_fetch::Error),
-    #[error(transparent)]
-    GitOpen(#[from] gix::open::Error),
-    #[error(transparent)]
-    GitPrepareFetch(#[from] gix::remote::fetch::prepare::Error),
+    Git(#[from] gix::Error),
     #[error(transparent)]
     Wheel(#[from] wheel::Error),
     #[cfg(unix)]

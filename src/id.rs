@@ -339,12 +339,6 @@ where
     }
 }
 
-impl From<Id<Races>> for mhstatus::RaceId {
-    fn from(id: Id<Races>) -> Self {
-        Self(id.inner)
-    }
-}
-
 #[allow(dead_code)]
 pub(crate) enum ZsrBackends {}
 
