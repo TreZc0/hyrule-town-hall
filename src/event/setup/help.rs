@@ -44,7 +44,7 @@ pub(super) fn label(field: &str, title: &str) -> RawHtml<String> {
         ],
         "discord_organizer_channel" => &[
             "A Discord destination for organizer-facing event messages. Use a staff channel that the bot can access, and enter its numeric channel ID.",
-            "Organizers may receive workflow issues and actions requiring follow-up. This field does not grant organizer access to the website; manage website organizers in the organizer section below.",
+            "Organizers may receive workflow issues and actions requiring follow-up. Only game and global admins can grant organizer access to the website.",
         ],
         "discord_scheduling_channel" => &[
             "The Discord channel used for race scheduling threads. Enter the channel's numeric ID and ensure the bot can create and manage the required threads there.",

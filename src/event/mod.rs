@@ -812,6 +812,21 @@ impl<'a> Data<'a> {
             .collect())
     }
 
+    async fn is_organizer(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        user: &User,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM organizers WHERE series = $1 AND event = $2 AND organizer = $3) AS "exists!""#,
+            self.series as _,
+            &self.event,
+            user.id as _,
+        )
+        .fetch_one(&mut **transaction)
+        .await
+    }
+
     pub(crate) async fn organizers(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
@@ -1199,7 +1214,7 @@ impl<'a> Data<'a> {
                     }
                 }
                 @if let Some(me) = me {
-                    @let is_organizer_or_global = self.organizers(transaction).await?.contains(me) || me.is_global_admin();
+                    @let is_organizer_or_global = me.is_global_admin() || self.is_organizer(transaction, me).await?;
                     @let is_game_admin = if let Some(game) = self.game(&mut *transaction).await? { game.is_admin(&mut *transaction, me).await.map_err(Error::from)? } else { false };
                     @if !self.is_ended() && (is_organizer_or_global || is_game_admin) {
                         @if let Tab::Configure = tab {
@@ -1227,7 +1242,7 @@ impl<'a> Data<'a> {
                             a(class = "button", href = uri!(qualifiers::get(self.series, &*self.event))) : "Qualifiers & Asyncs";
                         }
                     }
-                    @if !self.is_ended() && (me.is_global_admin() || is_game_admin) {
+                    @if !self.is_ended() && (is_organizer_or_global || is_game_admin) {
                         @if let Tab::Setup = tab {
                             a(class = "button selected", href? = is_subpage.then(|| uri!(setup::get(self.series, &*self.event)))) : "Setup";
                         } else {

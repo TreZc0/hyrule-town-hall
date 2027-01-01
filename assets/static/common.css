@@ -1816,6 +1816,87 @@ p.error {
 .setting-help-body summary { cursor: pointer; font-weight: 600; }
 .setting-help-body .help { margin-left: 0; font-style: normal; }
 
+/* Advanced event settings */
+.event-setup {
+  max-width: 72rem;
+  margin: 1.5rem 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+.setup-warning {
+  padding: 0.85rem 1rem;
+  border-left: 4px solid #e5b951;
+  background: #302a24;
+  color: #ffe1a1;
+}
+.setup-jump {
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+}
+.setup-jump a {
+  padding: 0.4rem 0.65rem;
+  color: #a4ceff;
+  border-radius: 0.3rem;
+}
+.event-setup > form {
+  margin: 1rem 0;
+  padding: clamp(0.75rem, 2vw, 1.5rem);
+  border-radius: 0.5rem;
+}
+.event-setup h3 { margin: 0 0 1rem; scroll-margin-top: 1rem; }
+.event-setup h3:not(:first-of-type), .event-setup > h3 {
+  margin-top: 2rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--border);
+}
+.setup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  column-gap: 1.5rem;
+}
+.event-setup fieldset {
+  min-width: 0;
+  margin: 0 0 1rem;
+  padding: 0;
+  border: 0;
+}
+.event-setup fieldset.error { border: 1px solid #c00000; padding: 0.75rem; }
+.event-setup :is(input:not([type="checkbox"], [type="submit"], [type="hidden"]), select, textarea) {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0.35rem 0 !important;
+  padding: 0.5rem !important;
+  border-radius: 0.35rem;
+  background: var(--bg-primary);
+}
+.event-setup textarea { font-family: monospace; }
+.event-setup .help { display: block; margin: 0.25rem 0; color: var(--text-muted); font-style: normal; }
+.event-setup .setting-label { max-width: 100%; }
+.event-setup input[type="checkbox"] { accent-color: #79b5ff; }
+.event-setup form > fieldset:last-child { margin: 0; }
+.event-setup > form:first-of-type > fieldset:last-child {
+  position: sticky;
+  bottom: 0;
+  padding-block: 0.75rem;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.event-setup :is(input, textarea, select, button) { scroll-margin-bottom: 5rem; }
+.event-setup input[type="submit"] {
+  color: var(--bg-primary);
+  background: #79b5ff;
+  font: inherit;
+  font-weight: 600;
+}
+.event-setup input[type="submit"]:hover { background: #a4ceff; }
+.event-setup li form { display: inline; border: 0; padding: 0; background: transparent; }
+
 /* Shared, keyboard-accessible references beside the event configuration editors. */
 .configuration-guide {
     margin-block: 1rem;

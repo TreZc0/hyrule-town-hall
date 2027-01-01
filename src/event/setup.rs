@@ -44,6 +44,32 @@ async fn can_manage_series(
     Ok(game.is_admin(transaction, user).await?)
 }
 
+#[derive(PartialEq, Eq)]
+enum SetupAccess {
+    Denied,
+    Organizer,
+    Admin,
+}
+
+async fn setup_access(
+    transaction: &mut Transaction<'_, Postgres>,
+    user: &User,
+    event: &Data<'_>,
+) -> Result<SetupAccess, event::Error> {
+    if can_manage_series(transaction, user, event.series).await? {
+        Ok(SetupAccess::Admin)
+    } else if event.is_organizer(transaction, user).await? {
+        Ok(SetupAccess::Organizer)
+    } else {
+        Ok(SetupAccess::Denied)
+    }
+}
+
+const ORGANIZER_MANAGEMENT_DENIED: &str =
+    "Only admins for this event's game and global admins can manage organizers.";
+const SETUP_DENIED: &str =
+    "Only organizers of this event, admins for its game and global admins can access Event Setup.";
+
 fn apply_choice_resolution(
     seed_gen_type: Option<&str>,
     seed_config: Option<&mut serde_json::Value>,
@@ -208,261 +234,347 @@ async fn setup_form(
         None => String::new(),
     };
 
-    let can_manage = if let Some(ref me) = me {
-        can_manage_series(&mut transaction, me, event.series).await?
-    } else {
-        false
-    };
     let content = if event.is_ended() {
         html! {
             article {
                 p : "This event has ended and can no longer be configured.";
             }
         }
-    } else if me.is_some() {
-        if can_manage {
+    } else if let Some(me) = &me {
+        let access = setup_access(&mut transaction, me, &event).await?;
+        if access != SetupAccess::Denied {
             let mut errors = ctx.errors().collect_vec();
-            let all_events = sqlx::query!(
-                r#"SELECT series AS "series: crate::series::Series", event, display_name FROM events ORDER BY series, event"#
-            ).fetch_all(&mut *transaction).await.unwrap_or_default();
             html! {
-                article {
+                article(class = "event-setup") {
                     h2 : "Event Setup";
+                    p(class = "setup-warning") : "Please note that this page is for advanced configuration and changes should be made carefully";
+                    nav(class = "setup-jump", aria_label = "Event setup sections") {
+                        a(href = "#setup-event") : "Event details";
+                        a(href = "#setup-visibility") : "Visibility";
+                        a(href = "#setup-discord") : "Discord";
+                        a(href = "#setup-format") : "Format & brackets";
+                        a(href = "#setup-rooms") : "Race rooms";
+                        a(href = "#setup-qualifiers") : "Qualifiers & asyncs";
+                        a(href = "#setup-draft") : "Draft";
+                        a(href = "#setup-seeds") : "Seed generation";
+                        a(href = "#setup-entry") : "Enter flow";
+                        @if access == SetupAccess::Admin {
+                            a(href = "#setup-organizers") : "Organizers";
+                        }
+                    }
+                    p : "Use Save Event Settings for all sections through seed generation. Save the enter flow separately.";
 
                     : full_form(uri!(post(event.series, &*event.event)), csrf, html! {
-                        h3 : "Basic Event Information";
+                        h3(id = "setup-event") : "Event details";
+                        div(class = "setup-grid") {
+                            : form_field("display_name", &mut errors, html! {
+                                label(for = "display_name") : "Display Name";
+                                input(type = "text", id = "display_name", name = "display_name", value = ctx.field_value("display_name").unwrap_or(&event.display_name));
+                            });
+                            : form_field("short_name", &mut errors, html! {
+                                label(for = "short_name") : "Short Name";
+                                input(type = "text", id = "short_name", name = "short_name", value = ctx.field_value("short_name").unwrap_or(
+                                    &event.short_name.clone().unwrap_or_default()
+                                ));
+                                label(class = "help") : " (Used in compact displays)";
+                            });
+                            : form_field("start", &mut errors, html! {
+                                : help::label("start", "Start Time (UTC)");
+                                input(type = "datetime-local", id = "start", name = "start", value = ctx.field_value("start").unwrap_or(
+                                    &event.start(&mut transaction).await?.map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("end", &mut errors, html! {
+                                : help::label("end", "End Time (UTC)");
+                                input(type = "datetime-local", id = "end", name = "end", value = ctx.field_value("end").unwrap_or(
+                                    &event.end.map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("language", &mut errors, html! {
+                                : help::label("language", "Language");
+                                select(id = "language", name = "language") {
+                                    option(value = "en", selected? = ctx.field_value("language").map_or(event.language == English, |v| v == "en")) : "English";
+                                    option(value = "fr", selected? = ctx.field_value("language").map_or(event.language == French, |v| v == "fr")) : "French";
+                                    option(value = "de", selected? = ctx.field_value("language").map_or(event.language == German, |v| v == "de")) : "German";
+                                    option(value = "pt", selected? = ctx.field_value("language").map_or(event.language == Portuguese, |v| v == "pt")) : "Portuguese";
+                                }
+                            });
+                            : form_field("video_url", &mut errors, html! {
+                                label(for = "video_url") : "Video URL";
+                                input(type = "url", id = "video_url", name = "video_url", value = ctx.field_value("video_url").unwrap_or(
+                                    &event.video_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("enter_url", &mut errors, html! {
+                                : help::label("enter_url", "Enter URL");
+                                input(type = "url", id = "enter_url", name = "enter_url", value = ctx.field_value("enter_url").unwrap_or(
+                                    &event.enter_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
+                                ));
+                                label(class = "help") : " (URL for signing up/entering the event)";
+                            });
+                            : form_field("teams_url", &mut errors, html! {
+                                : help::label("teams_url", "Teams URL");
+                                input(type = "url", id = "teams_url", name = "teams_url", value = ctx.field_value("teams_url").unwrap_or(
+                                    &event.teams_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
+                                ));
+                                label(class = "help") : " (External URL for teams information)";
+                            });
+                        }
 
-                        : form_field("display_name", &mut errors, html! {
-                            label(for = "display_name") : "Display Name";
-                            input(type = "text", id = "display_name", name = "display_name", value = ctx.field_value("display_name").unwrap_or(&event.display_name), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("start", &mut errors, html! {
-                            : help::label("start", "Start Time");
-                            input(type = "datetime-local", id = "start", name = "start", value = ctx.field_value("start").unwrap_or(
-                                &event.start(&mut transaction).await?.map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("end", &mut errors, html! {
-                            : help::label("end", "End Time");
-                            input(type = "datetime-local", id = "end", name = "end", value = ctx.field_value("end").unwrap_or(
-                                &event.end.map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("url", &mut errors, html! {
-                            : help::label("url", "Event URL (start.gg/Challonge)");
-                            input(type = "url", id = "url", name = "url", value = ctx.field_value("url").unwrap_or(
-                                &event.url.as_ref().map(|u| u.to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("video_url", &mut errors, html! {
-                            label(for = "video_url") : "Video URL";
-                            input(type = "url", id = "video_url", name = "video_url", value = ctx.field_value("video_url").unwrap_or(
-                                &event.video_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_invite_url", &mut errors, html! {
-                            : help::label("discord_invite_url", "Discord Invite URL");
-                            input(type = "url", id = "discord_invite_url", name = "discord_invite_url", value = ctx.field_value("discord_invite_url").unwrap_or(
-                                &event.discord_invite_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_guild", &mut errors, html! {
-                            : help::label("discord_guild", "Discord Guild ID");
-                            input(type = "text", id = "discord_guild", name = "discord_guild", value = ctx.field_value("discord_guild").unwrap_or(
-                                &event.discord_guild.map(|g| g.get().to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_race_room_channel", &mut errors, html! {
-                            : help::label("discord_race_room_channel", "Discord Race Room Channel ID");
-                            input(type = "text", id = "discord_race_room_channel", name = "discord_race_room_channel", value = ctx.field_value("discord_race_room_channel").unwrap_or(
-                                &event.discord_race_room_channel.map(|c| c.get().to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_race_results_channel", &mut errors, html! {
-                            : help::label("discord_race_results_channel", "Discord Race Results Channel ID");
-                            input(type = "text", id = "discord_race_results_channel", name = "discord_race_results_channel", value = ctx.field_value("discord_race_results_channel").unwrap_or(
-                                &event.discord_race_results_channel.map(|c| c.get().to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_volunteer_info_channel", &mut errors, html! {
-                            : help::label("discord_volunteer_info_channel", "Discord Volunteer Info Channel ID");
-                            input(type = "text", id = "discord_volunteer_info_channel", name = "discord_volunteer_info_channel", value = ctx.field_value("discord_volunteer_info_channel").unwrap_or(
-                                &event.discord_volunteer_info_channel.map(|c| c.get().to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_organizer_channel", &mut errors, html! {
-                            : help::label("discord_organizer_channel", "Discord Organizer Channel ID");
-                            input(type = "text", id = "discord_organizer_channel", name = "discord_organizer_channel", value = ctx.field_value("discord_organizer_channel").unwrap_or(
-                                &event.discord_organizer_channel.map(|c| c.get().to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_scheduling_channel", &mut errors, html! {
-                            : help::label("discord_scheduling_channel", "Discord Scheduling Channel ID");
-                            input(type = "text", id = "discord_scheduling_channel", name = "discord_scheduling_channel", value = ctx.field_value("discord_scheduling_channel").unwrap_or(
-                                &event.discord_scheduling_channel.map(|c| c.get().to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_async_channel", &mut errors, html! {
-                            : help::label("discord_async_channel", "Discord Async Channel ID");
-                            input(type = "text", id = "discord_async_channel", name = "discord_async_channel", value = ctx.field_value("discord_async_channel").unwrap_or(
-                                &event.discord_async_channel.map(|c| c.get().to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("discord_participant_role", &mut errors, html! {
-                            : help::label("discord_participant_role", "Discord Participant Role ID");
-                            input(type = "text", id = "discord_participant_role", name = "discord_participant_role", value = ctx.field_value("discord_participant_role").unwrap_or(
-                                &participant_role_id.map(|id| id.to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                            label(class = "help") : "(Role assigned to players when they enter this event)";
-                        });
-
-                        : form_field("short_name", &mut errors, html! {
-                            label(for = "short_name") : "Short Name";
-                            input(type = "text", id = "short_name", name = "short_name", value = ctx.field_value("short_name").unwrap_or(
-                                &event.short_name.clone().unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                            label(class = "help") : " (Used in compact displays)";
-                        });
-
+                        h3(id = "setup-visibility") : "Visibility";
                         : form_field("listed", &mut errors, html! {
                             input(type = "checkbox", id = "listed", name = "listed", checked? = ctx.field_value("listed").map_or(event.listed, |value| value == "on"));
                             : help::label("listed", "Listed");
                             label(class = "help") : " (Show this event on the main page)";
                         });
+                        : form_field("hide_teams_tab", &mut errors, html! {
+                            input(type = "checkbox", id = "hide_teams_tab", name = "hide_teams_tab", checked? = ctx.field_value("hide_teams_tab").map_or(event.hide_teams_tab, |value| value == "on"));
+                            : help::label("hide_teams_tab", "Hide Teams Tab");
+                        });
+                        : form_field("hide_races_tab", &mut errors, html! {
+                            input(type = "checkbox", id = "hide_races_tab", name = "hide_races_tab", checked? = ctx.field_value("hide_races_tab").map_or(event.hide_races_tab, |value| value == "on"));
+                            : help::label("hide_races_tab", "Hide Races Tab");
+                        });
+                        : form_field("hide_entrants", &mut errors, html! {
+                            input(type = "checkbox", id = "hide_entrants", name = "hide_entrants", checked? = ctx.field_value("hide_entrants").map_or(event.hide_entrants, |value| value == "on"));
+                            : help::label("hide_entrants", "Hide Entrants");
+                        });
+                        : form_field("show_opt_out", &mut errors, html! {
+                            input(type = "checkbox", id = "show_opt_out", name = "show_opt_out", checked? = ctx.field_value("show_opt_out").map_or(event.show_opt_out, |value| value == "on"));
+                            : help::label("show_opt_out", "Show Opt-Out");
+                        });
+                        : form_field("swiss_standings", &mut errors, html! {
+                            input(type = "checkbox", id = "swiss_standings", name = "swiss_standings", checked? = ctx.field_value("swiss_standings").map_or(event.swiss_standings, |value| value == "on"));
+                            : help::label("swiss_standings", "Show Swiss Standings Tab");
+                        });
 
+                        h3(id = "setup-discord") : "Discord";
+                        div(class = "setup-grid") {
+                            : form_field("discord_invite_url", &mut errors, html! {
+                                : help::label("discord_invite_url", "Discord Invite URL");
+                                input(type = "url", id = "discord_invite_url", name = "discord_invite_url", value = ctx.field_value("discord_invite_url").unwrap_or(
+                                    &event.discord_invite_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_guild", &mut errors, html! {
+                                : help::label("discord_guild", "Discord Guild ID");
+                                input(type = "text", id = "discord_guild", name = "discord_guild", value = ctx.field_value("discord_guild").unwrap_or(
+                                    &event.discord_guild.map(|g| g.get().to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_race_room_channel", &mut errors, html! {
+                                : help::label("discord_race_room_channel", "Discord Race Room Channel ID");
+                                input(type = "text", id = "discord_race_room_channel", name = "discord_race_room_channel", value = ctx.field_value("discord_race_room_channel").unwrap_or(
+                                    &event.discord_race_room_channel.map(|c| c.get().to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_race_results_channel", &mut errors, html! {
+                                : help::label("discord_race_results_channel", "Discord Race Results Channel ID");
+                                input(type = "text", id = "discord_race_results_channel", name = "discord_race_results_channel", value = ctx.field_value("discord_race_results_channel").unwrap_or(
+                                    &event.discord_race_results_channel.map(|c| c.get().to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_scheduling_channel", &mut errors, html! {
+                                : help::label("discord_scheduling_channel", "Discord Scheduling Channel ID");
+                                input(type = "text", id = "discord_scheduling_channel", name = "discord_scheduling_channel", value = ctx.field_value("discord_scheduling_channel").unwrap_or(
+                                    &event.discord_scheduling_channel.map(|c| c.get().to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_async_channel", &mut errors, html! {
+                                : help::label("discord_async_channel", "Discord Async Channel ID");
+                                input(type = "text", id = "discord_async_channel", name = "discord_async_channel", value = ctx.field_value("discord_async_channel").unwrap_or(
+                                    &event.discord_async_channel.map(|c| c.get().to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_organizer_channel", &mut errors, html! {
+                                : help::label("discord_organizer_channel", "Discord Organizer Channel ID");
+                                input(type = "text", id = "discord_organizer_channel", name = "discord_organizer_channel", value = ctx.field_value("discord_organizer_channel").unwrap_or(
+                                    &event.discord_organizer_channel.map(|c| c.get().to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_volunteer_info_channel", &mut errors, html! {
+                                : help::label("discord_volunteer_info_channel", "Discord Volunteer Info Channel ID");
+                                input(type = "text", id = "discord_volunteer_info_channel", name = "discord_volunteer_info_channel", value = ctx.field_value("discord_volunteer_info_channel").unwrap_or(
+                                    &event.discord_volunteer_info_channel.map(|c| c.get().to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("discord_participant_role", &mut errors, html! {
+                                : help::label("discord_participant_role", "Discord Participant Role ID");
+                                input(type = "text", id = "discord_participant_role", name = "discord_participant_role", value = ctx.field_value("discord_participant_role").unwrap_or(
+                                    &participant_role_id.map(|id| id.to_string()).unwrap_or_default()
+                                ));
+                                label(class = "help") : "(Role assigned to players when they enter this event)";
+                            });
+                        }
+                        : form_field("force_custom_role_binding", &mut errors, html! {
+                            input(type = "checkbox", id = "force_custom_role_binding", name = "force_custom_role_binding", checked? = ctx.field_value("force_custom_role_binding").map_or(event.force_custom_role_binding, |value| value == "on"));
+                            : help::label("force_custom_role_binding", "Use event-specific volunteer roles");
+                            label(class = "help") : " (When enabled, uses event-specific role bindings. When disabled, uses game-level volunteer roles.)";
+                        });
+
+                        h3(id = "setup-format") : "Format & brackets";
+                        div(class = "setup-grid") {
+                            : form_field("team_config", &mut errors, html! {
+                                : help::label("team_config", "Team Configuration");
+                                select(id = "team_config", name = "team_config") {
+                                    option(value = "solo", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::Solo), |v| v == "solo")) : "Solo";
+                                    option(value = "coop", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::CoOp), |v| v == "coop")) : "Co-op";
+                                    option(value = "tfbcoop", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::TfbCoOp), |v| v == "tfbcoop")) : "TFB Co-op";
+                                    option(value = "pictionary", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::Pictionary), |v| v == "pictionary")) : "Pictionary";
+                                    option(value = "multiworld", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::Multiworld), |v| v == "multiworld")) : "Multiworld";
+                                }
+                            });
+                            : form_field("default_game_count", &mut errors, html! {
+                                : help::label("default_game_count", "Default Game Count");
+                                input(type = "number", id = "default_game_count", name = "default_game_count", min = "1", value = ctx.field_value("default_game_count").unwrap_or(&event.default_game_count.to_string()));
+                            });
+                            : form_field("url", &mut errors, html! {
+                                : help::label("url", "Event URL (start.gg/Challonge)");
+                                input(type = "url", id = "url", name = "url", value = ctx.field_value("url").unwrap_or(
+                                    &event.url.as_ref().map(|u| u.to_string()).unwrap_or_default()
+                                ));
+                            });
+                            : form_field("challonge_community", &mut errors, html! {
+                                : help::label("challonge_community", "Challonge Community");
+                                input(type = "text", id = "challonge_community", name = "challonge_community", value = ctx.field_value("challonge_community").unwrap_or(
+                                    &event.challonge_community.clone().unwrap_or_default()
+                                ));
+                            });
+                        }
+                        : form_field("is_single_race", &mut errors, html! {
+                            input(type = "checkbox", id = "is_single_race", name = "is_single_race", checked? = ctx.field_value("is_single_race").map_or(event.is_single_race, |value| value == "on"));
+                            : help::label("is_single_race", "Single Race Event");
+                        });
+                        : form_field("is_live_event", &mut errors, html! {
+                            input(type = "checkbox", id = "is_live_event", name = "is_live_event", checked? = ctx.field_value("is_live_event").map_or(event.is_live_event, |value| value == "on"));
+                            : help::label("is_live_event", "Is Live Event");
+                            label(class = "help") : " (In-person event: scheduled races after the event starts send notifications instead of creating racetime.gg rooms.)";
+                        });
+                        : form_field("startgg_bracket_draft_seeding", &mut errors, html! {
+                            input(type = "checkbox", id = "startgg_bracket_draft_seeding", name = "startgg_bracket_draft_seeding", checked? = ctx.field_value("startgg_bracket_draft_seeding").map_or(ctx.field_value("display_name").is_none() && event.startgg_bracket_draft_seeding, |value| value == "on"));
+                            : help::label("startgg_bracket_draft_seeding", "Use start.gg bracket seeds for draft priority in elimination matches");
+                        });
+                        : form_field("startgg_double_rr", &mut errors, html! {
+                            input(type = "checkbox", id = "startgg_double_rr", name = "startgg_double_rr", checked? = ctx.field_value("startgg_double_rr").map_or(event.startgg_double_rr, |value| value == "on"));
+                            : help::label("startgg_double_rr", "start.gg double round-robin mode");
+                            label(class = "help") : " (When enabled with a start.gg round-robin best-of-1 bracket, HTH schedules 2 games per set and force-closes the start.gg set after both are played.)";
+                        });
+                        : form_field("startgg_rr_play_all", &mut errors, html! {
+                            input(type = "checkbox", id = "startgg_rr_play_all", name = "startgg_rr_play_all", checked? = ctx.field_value("startgg_rr_play_all").map_or(event.startgg_rr_play_all, |value| value == "on"));
+                            : help::label("startgg_rr_play_all", "Play all three games in start.gg round-robin BO3 sets");
+                            label(class = "help") : " (Requires game 3 even at 2–0. Configure those pools as best-of-3 on start.gg.)";
+                        });
+
+                        h3(id = "setup-rooms") : "Race rooms";
+                        div(class = "setup-grid") {
+                            : form_field("racetime_goal_slug", &mut errors, html! {
+                                : help::label("racetime_goal_slug", "Goal Slug");
+                                input(type = "text", id = "racetime_goal_slug", name = "racetime_goal_slug", value = ctx.field_value("racetime_goal_slug").unwrap_or_else(|| event.racetime_goal_slug.as_deref().unwrap_or("")), placeholder = "Exact goal string on racetime.gg (empty = no goal)");
+                            });
+                            : form_field("is_custom_goal", &mut errors, html! {
+                                input(type = "checkbox", id = "is_custom_goal", name = "is_custom_goal", checked? = ctx.field_value("is_custom_goal").map_or(event.is_custom_goal, |value| value == "on"));
+                                : help::label("is_custom_goal", "Is Custom Goal");
+                                label(class = "help") : " (When enabled, the racetime.gg goal is a custom goal rather than a standard one.)";
+                            });
+                            : form_field("live_room_open_minutes_before", &mut errors, html! {
+                                : help::label("live_room_open_minutes_before", "Open live rooms (minutes before start)");
+                                input(type = "number", id = "live_room_open_minutes_before", name = "live_room_open_minutes_before", min = "15", max = "60", required, value = ctx.field_value("live_room_open_minutes_before").unwrap_or(&event.live_room_open_minutes_before.to_string()));
+                            });
+                            : form_field("async_room_open_minutes_before", &mut errors, html! {
+                                : help::label("async_room_open_minutes_before", "Open async rooms (minutes before start)");
+                                input(type = "number", id = "async_room_open_minutes_before", name = "async_room_open_minutes_before", min = "15", max = "60", required, value = ctx.field_value("async_room_open_minutes_before").unwrap_or(&event.async_room_open_minutes_before.to_string()));
+                            });
+                            : form_field("start_delay", &mut errors, html! {
+                                : help::label("start_delay", "Start Delay (seconds)");
+                                input(type = "number", id = "start_delay", name = "start_delay", value = ctx.field_value("start_delay").unwrap_or(&event.start_delay.to_string()));
+                            });
+                            : form_field("start_delay_open", &mut errors, html! {
+                                : help::label("start_delay_open", "Start Delay Open (seconds)");
+                                input(type = "text", id = "start_delay_open", name = "start_delay_open", value = ctx.field_value("start_delay_open").unwrap_or(
+                                    &event.start_delay_open.map(|d| d.to_string()).unwrap_or_default()
+                                ));
+                                label(class = "help") : " (Leave empty to use same as Start Delay)";
+                            });
+                            : form_field("open_stream_delay", &mut errors, html! {
+                                : help::label("open_stream_delay", "Open Stream Delay");
+                                input(type = "text", id = "open_stream_delay", name = "open_stream_delay", value = ctx.field_value("open_stream_delay").unwrap_or(&unparse_duration(event.open_stream_delay)));
+                                label(class = "help") : " (Format: '15s')";
+                            });
+                            : form_field("invitational_stream_delay", &mut errors, html! {
+                                : help::label("invitational_stream_delay", "Invitational Stream Delay");
+                                input(type = "text", id = "invitational_stream_delay", name = "invitational_stream_delay", value = ctx.field_value("invitational_stream_delay").unwrap_or(&unparse_duration(event.invitational_stream_delay)));
+                                label(class = "help") : " (Format: '30s')";
+                            });
+                        }
                         : form_field("emulator_settings_reminder", &mut errors, html! {
                             input(type = "checkbox", id = "emulator_settings_reminder", name = "emulator_settings_reminder", checked? = ctx.field_value("emulator_settings_reminder").map_or(event.emulator_settings_reminder, |value| value == "on"));
                             : help::label("emulator_settings_reminder", "Emulator Settings Reminder");
                         });
-
                         : form_field("prevent_late_joins", &mut errors, html! {
                             input(type = "checkbox", id = "prevent_late_joins", name = "prevent_late_joins", checked? = ctx.field_value("prevent_late_joins").map_or(event.prevent_late_joins, |value| value == "on"));
                             : help::label("prevent_late_joins", "Prevent Late Joins");
                             label(class = "help") : " (Block joining races after they start)";
                         });
-
                         : form_field("fpa_enabled", &mut errors, html! {
                             input(type = "checkbox", id = "fpa_enabled", name = "fpa_enabled", checked? = ctx.field_value("fpa_enabled").map_or(event.fpa_enabled, |value| value == "on"));
                             : help::label("fpa_enabled", "FPA Enabled");
                             label(class = "help") : " (Announce fair play agreement when official race rooms open)";
                         });
-
                         : form_field("auto_start_with_restream", &mut errors, html! {
                             input(type = "checkbox", id = "auto_start_with_restream", name = "auto_start_with_restream", checked? = ctx.field_value("auto_start_with_restream").map_or(event.auto_start_with_restream, |value| value == "on"));
                             : help::label("auto_start_with_restream", "Auto-start races with restreams");
                             label(class = "help") : " (Restreamers can use !restream when they arrive to disable auto-start until the restream is ready)";
                         });
 
-                        h3 : "Additional Settings";
-
-                        : form_field("enter_url", &mut errors, html! {
-                            : help::label("enter_url", "Enter URL");
-                            input(type = "url", id = "enter_url", name = "enter_url", value = ctx.field_value("enter_url").unwrap_or(
-                                &event.enter_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                            label(class = "help") : " (URL for signing up/entering the event)";
+                        h3(id = "setup-qualifiers") : "Qualifiers & asyncs";
+                        : form_field("qualifier_mode", &mut errors, html! {
+                            : help::label("qualifier_mode", "Qualification method");
+                            select(id = "qualifier_mode", name = "qualifier_mode") {
+                                @for (slug, label) in [("none", "No qualification"), ("rank", "Stored qualifier ranks"), ("single", "Single async qualifier"), ("score", "Configured scoring"), ("pooled_by_mode", "Pooled by mode")] {
+                                    option(value = slug, selected? = ctx.field_value("qualifier_mode").unwrap_or(&event.qualifier_mode) == slug) : label;
+                                }
+                            }
+                            label(class = "help") : "Choose how entrants qualify. For Stored qualifier ranks, assign entrant ranks on the Qualifiers page after creating the event. Ranks and async submissions only affect qualification when their method is selected. Configured scoring combines live qualifier races and qualifier async results.";
                         });
-
-                        : form_field("teams_url", &mut errors, html! {
-                            : help::label("teams_url", "Teams URL");
-                            input(type = "url", id = "teams_url", name = "teams_url", value = ctx.field_value("teams_url").unwrap_or(
-                                &event.teams_url.as_ref().map(|u| u.to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                            label(class = "help") : " (External URL for teams information)";
-                        });
-
-                        : form_field("challonge_community", &mut errors, html! {
-                            : help::label("challonge_community", "Challonge Community");
-                            input(type = "text", id = "challonge_community", name = "challonge_community", value = ctx.field_value("challonge_community").unwrap_or(
-                                &event.challonge_community.clone().unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("team_config", &mut errors, html! {
-                            : help::label("team_config", "Team Configuration");
-                            select(id = "team_config", name = "team_config", style = "width: 100%; max-width: 600px;") {
-                                option(value = "solo", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::Solo), |v| v == "solo")) : "Solo";
-                                option(value = "coop", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::CoOp), |v| v == "coop")) : "Co-op";
-                                option(value = "tfbcoop", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::TfbCoOp), |v| v == "tfbcoop")) : "TFB Co-op";
-                                option(value = "pictionary", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::Pictionary), |v| v == "pictionary")) : "Pictionary";
-                                option(value = "multiworld", selected? = ctx.field_value("team_config").map_or(matches!(event.team_config, TeamConfig::Multiworld), |v| v == "multiworld")) : "Multiworld";
+                        : form_field("qualifier_score_kind", &mut errors, html! {
+                            : help::label("qualifier_score_kind", "Qualifier Score Kind");
+                            select(id = "qualifier_score_kind", name = "qualifier_score_kind") {
+                                option(value = "", selected? = ctx.field_value("qualifier_score_kind").map_or(event.qualifier_score_kind_str.is_none(), |v| v.is_empty())) : "None";
+                                @for (slug, label) in &[
+                                    ("time_relative", "Time relative to par (configurable)"),
+                                    ("standard", "Standard"),
+                                    ("sgl_2023_online", "SGL 2023 Online"),
+                                    ("sgl_2024_online", "SGL 2024 Online"),
+                                    ("sgl_2025_online", "SGL 2025 Online"),
+                                    ("twwr_miniblins26", "TWWR Miniblins 26"),
+                                    ("twwr_main", "TWWR Main"),
+                                ] {
+                                    option(value = slug, data_score_defaults = score_config_defaults(slug, false), data_score_new_defaults = score_config_defaults(slug, true), selected? = ctx.field_value("qualifier_score_kind").map_or(event.qualifier_score_kind_str.as_deref() == Some(slug), |v| v == *slug)) : *label;
+                                }
                             }
                         });
-
-                        : form_field("language", &mut errors, html! {
-                            : help::label("language", "Language");
-                            select(id = "language", name = "language", style = "width: 100%; max-width: 600px;") {
-                                option(value = "en", selected? = ctx.field_value("language").map_or(event.language == English, |v| v == "en")) : "English";
-                                option(value = "fr", selected? = ctx.field_value("language").map_or(event.language == French, |v| v == "fr")) : "French";
-                                option(value = "de", selected? = ctx.field_value("language").map_or(event.language == German, |v| v == "de")) : "German";
-                                option(value = "pt", selected? = ctx.field_value("language").map_or(event.language == Portuguese, |v| v == "pt")) : "Portuguese";
+                        : form_field("qualifier_score_config", &mut errors, html! {
+                            : help::label("qualifier_score_config", "Qualifier scoring parameters");
+                            div(id = "qualifier-score-json") {
+                                textarea(id = "qualifier_score_config", name = "qualifier_score_config", rows = "6") {
+                                    : ctx.field_value("qualifier_score_config").map(str::to_owned).unwrap_or_else(|| event.qualifier_score_config.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| score_config_defaults(event.qualifier_score_kind_str.as_deref().unwrap_or(""), false)));
+                                }
+                                label(class = "help") : "Leave empty to preserve the selected scoring strategy's defaults. Example: {\"par_finishers\":4,\"required_finishes\":3,\"counted_attempts\":6,\"best_results\":3}. Optional formula fields: scale, offset, minimum, maximum, rounding (none/floor/nearest), aggregation (sum/average). Average divides by best_results, counting missing results as zero.";
                             }
                         });
-
-                        : form_field("default_game_count", &mut errors, html! {
-                            : help::label("default_game_count", "Default Game Count");
-                            input(type = "number", id = "default_game_count", name = "default_game_count", min = "1", value = ctx.field_value("default_game_count").unwrap_or(&event.default_game_count.to_string()), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("open_stream_delay", &mut errors, html! {
-                            : help::label("open_stream_delay", "Open Stream Delay");
-                            input(type = "text", id = "open_stream_delay", name = "open_stream_delay", value = ctx.field_value("open_stream_delay").unwrap_or(&unparse_duration(event.open_stream_delay)), style = "width: 100%; max-width: 600px;");
-                            label(class = "help") : " (Format: '15s')";
-                        });
-                        : form_field("live_room_open_minutes_before", &mut errors, html! {
-                            : help::label("live_room_open_minutes_before", "Open live rooms (minutes before start)");
-                            input(type = "number", id = "live_room_open_minutes_before", name = "live_room_open_minutes_before", min = "15", max = "60", required, value = ctx.field_value("live_room_open_minutes_before").unwrap_or(&event.live_room_open_minutes_before.to_string()));
-                        });
-                        : form_field("async_room_open_minutes_before", &mut errors, html! {
-                            : help::label("async_room_open_minutes_before", "Open async rooms (minutes before start)");
-                            input(type = "number", id = "async_room_open_minutes_before", name = "async_room_open_minutes_before", min = "15", max = "60", required, value = ctx.field_value("async_room_open_minutes_before").unwrap_or(&event.async_room_open_minutes_before.to_string()));
-                        });
-
-                        : form_field("invitational_stream_delay", &mut errors, html! {
-                            : help::label("invitational_stream_delay", "Invitational Stream Delay");
-                            input(type = "text", id = "invitational_stream_delay", name = "invitational_stream_delay", value = ctx.field_value("invitational_stream_delay").unwrap_or(&unparse_duration(event.invitational_stream_delay)), style = "width: 100%; max-width: 600px;");
-                            label(class = "help") : " (Format: '30s')";
-                        });
-
-                        : form_field("hide_teams_tab", &mut errors, html! {
-                            input(type = "checkbox", id = "hide_teams_tab", name = "hide_teams_tab", checked? = ctx.field_value("hide_teams_tab").map_or(event.hide_teams_tab, |value| value == "on"));
-                            : help::label("hide_teams_tab", "Hide Teams Tab");
-                        });
-
-                        : form_field("hide_races_tab", &mut errors, html! {
-                            input(type = "checkbox", id = "hide_races_tab", name = "hide_races_tab", checked? = ctx.field_value("hide_races_tab").map_or(event.hide_races_tab, |value| value == "on"));
-                            : help::label("hide_races_tab", "Hide Races Tab");
-                        });
-
                         : form_field("show_qualifier_times", &mut errors, html! {
                             input(type = "checkbox", id = "show_qualifier_times", name = "show_qualifier_times", checked? = ctx.field_value("show_qualifier_times").map_or(event.show_qualifier_times, |value| value == "on"));
                             : help::label("show_qualifier_times", "Show Qualifier Times");
                         });
-
-                        : form_field("swiss_standings", &mut errors, html! {
-                            input(type = "checkbox", id = "swiss_standings", name = "swiss_standings", checked? = ctx.field_value("swiss_standings").map_or(event.swiss_standings, |value| value == "on"));
-                            : help::label("swiss_standings", "Show Swiss Standings Tab");
+                        : form_field("restrict_chat_in_qualifiers", &mut errors, html! {
+                            input(type = "checkbox", id = "restrict_chat_in_qualifiers", name = "restrict_chat_in_qualifiers", checked? = ctx.field_value("restrict_chat_in_qualifiers").map_or(event.restrict_chat_in_qualifiers, |value| value == "on"));
+                            : help::label("restrict_chat_in_qualifiers", "Restrict Chat in Qualifiers");
                         });
-
                         : form_field("automated_asyncs", &mut errors, html! {
                             input(type = "checkbox", id = "automated_asyncs", name = "automated_asyncs", checked? = ctx.field_value("automated_asyncs").map_or(event.automated_asyncs, |value| value == "on"));
                             : help::label("automated_asyncs", "Use automated Discord threads for qualifier asyncs");
                             label(class = "help") : " (When enabled, qualifier requests create private Discord threads with READY/countdown/FINISH buttons)";
                         });
-
                         : form_field("async_start_delay", &mut errors, html! {
                             : help::label("async_start_delay", "Force-Start Delay (minutes)");
                             input(type = "number", id = "async_start_delay", name = "async_start_delay", min = "0", value = ctx.field_value("async_start_delay").unwrap_or(
@@ -471,33 +583,10 @@ async fn setup_form(
                             label(class = "help") : " (After seed is distributed, auto-start after this many minutes. Leave empty or set 0 to disable.)";
                         });
 
-                        : form_field("show_opt_out", &mut errors, html! {
-                            input(type = "checkbox", id = "show_opt_out", name = "show_opt_out", checked? = ctx.field_value("show_opt_out").map_or(event.show_opt_out, |value| value == "on"));
-                            : help::label("show_opt_out", "Show Opt-Out");
-                        });
-
-                        : form_field("force_custom_role_binding", &mut errors, html! {
-                            input(type = "checkbox", id = "force_custom_role_binding", name = "force_custom_role_binding", checked? = ctx.field_value("force_custom_role_binding").map_or(event.force_custom_role_binding, |value| value == "on"));
-                            : help::label("force_custom_role_binding", "Use event-specific volunteer roles");
-                            label(class = "help") : " (When enabled, uses event-specific role bindings. When disabled, uses game-level volunteer roles.)";
-                        });
-
-                        h3 : "Racetime Bot Configuration";
-
-                        : form_field("racetime_goal_slug", &mut errors, html! {
-                            : help::label("racetime_goal_slug", "Goal Slug");
-                            input(type = "text", id = "racetime_goal_slug", name = "racetime_goal_slug", value = ctx.field_value("racetime_goal_slug").unwrap_or_else(|| event.racetime_goal_slug.as_deref().unwrap_or("")), style = "width: 100%; max-width: 600px;", placeholder = "Exact goal string on racetime.gg (empty = no goal)");
-                        });
-
-                        : form_field("is_custom_goal", &mut errors, html! {
-                            input(type = "checkbox", id = "is_custom_goal", name = "is_custom_goal", checked? = ctx.field_value("is_custom_goal").map_or(event.is_custom_goal, |value| value == "on"));
-                            : help::label("is_custom_goal", "Is Custom Goal");
-                            label(class = "help") : " (When enabled, the racetime.gg goal is a custom goal rather than a standard one.)";
-                        });
-
+                        h3(id = "setup-draft") : "Draft";
                         : form_field("draft_kind", &mut errors, html! {
                             : help::label("draft_kind", "Draft Kind");
-                            select(id = "draft_kind", name = "draft_kind", style = "width: 100%; max-width: 600px;") {
+                            select(id = "draft_kind", name = "draft_kind") {
                                 option(value = "", selected? = ctx.field_value("draft_kind").map_or(event.draft_kind_str.is_none(), |v| v.is_empty())) : "None";
                                 @for (slug, label) in &[
                                     ("s7", "S7"),
@@ -516,143 +605,18 @@ async fn setup_form(
                                 }
                             }
                         });
-
                         : form_field("draft_config", &mut errors, html! {
                             : help::label("draft_config", "Draft Config JSON");
-                            textarea(id = "draft_config", name = "draft_config", rows = "6", style = "font-family: monospace; width: 100%; max-width: 800px;") {
+                            textarea(id = "draft_config", name = "draft_config", rows = "6") {
                                 : ctx.field_value("draft_config").unwrap_or(&draft_config_string);
                             }
                             label(class = "help") : " (JSON configuration for generic draft modes. Leave empty if not applicable.)";
                         });
 
-                        : form_field("qualifier_mode", &mut errors, html! {
-                            : help::label("qualifier_mode", "Qualification method");
-                            select(id = "qualifier_mode", name = "qualifier_mode") {
-                                @for (slug, label) in [("none", "No qualification"), ("rank", "Stored qualifier ranks"), ("single", "Single async qualifier"), ("score", "Configured scoring"), ("pooled_by_mode", "Pooled by mode")] {
-                                    option(value = slug, selected? = ctx.field_value("qualifier_mode").unwrap_or(&event.qualifier_mode) == slug) : label;
-                                }
-                            }
-                            label(class = "help") : "Choose how entrants qualify. For Stored qualifier ranks, assign entrant ranks on the Qualifiers page after creating the event. Ranks and async submissions only affect qualification when their method is selected. Configured scoring combines live qualifier races and qualifier async results.";
-                        });
-
-                        : form_field("qualifier_score_kind", &mut errors, html! {
-                            : help::label("qualifier_score_kind", "Qualifier Score Kind");
-                            select(id = "qualifier_score_kind", name = "qualifier_score_kind", style = "width: 100%; max-width: 600px;") {
-                                option(value = "", selected? = ctx.field_value("qualifier_score_kind").map_or(event.qualifier_score_kind_str.is_none(), |v| v.is_empty())) : "None";
-                                @for (slug, label) in &[
-                                    ("time_relative", "Time relative to par (configurable)"),
-                                    ("standard", "Standard"),
-                                    ("sgl_2023_online", "SGL 2023 Online"),
-                                    ("sgl_2024_online", "SGL 2024 Online"),
-                                    ("sgl_2025_online", "SGL 2025 Online"),
-                                    ("twwr_miniblins26", "TWWR Miniblins 26"),
-                                    ("twwr_main", "TWWR Main"),
-                                ] {
-                                    option(value = slug, data_score_defaults = score_config_defaults(slug, false), data_score_new_defaults = score_config_defaults(slug, true), selected? = ctx.field_value("qualifier_score_kind").map_or(event.qualifier_score_kind_str.as_deref() == Some(slug), |v| v == *slug)) : *label;
-                                }
-                            }
-                        });
-
-                        : form_field("qualifier_score_config", &mut errors, html! {
-                            : help::label("qualifier_score_config", "Qualifier scoring parameters");
-                            div(id = "qualifier-score-json") {
-                                textarea(id = "qualifier_score_config", name = "qualifier_score_config", rows = "6", style = "font-family: monospace; width: 100%; max-width: 800px;") {
-                                    : ctx.field_value("qualifier_score_config").map(str::to_owned).unwrap_or_else(|| event.qualifier_score_config.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_else(|| score_config_defaults(event.qualifier_score_kind_str.as_deref().unwrap_or(""), false)));
-                                }
-                                label(class = "help") : "Leave empty to preserve the selected scoring strategy's defaults. Example: {\"par_finishers\":4,\"required_finishes\":3,\"counted_attempts\":6,\"best_results\":3}. Optional formula fields: scale, offset, minimum, maximum, rounding (none/floor/nearest), aggregation (sum/average). Average divides by best_results, counting missing results as zero.";
-                            }
-                        });
-
-                        : form_field("is_single_race", &mut errors, html! {
-                            input(type = "checkbox", id = "is_single_race", name = "is_single_race", checked? = ctx.field_value("is_single_race").map_or(event.is_single_race, |value| value == "on"));
-                            : help::label("is_single_race", "Single Race Event");
-                        });
-
-                        : form_field("hide_entrants", &mut errors, html! {
-                            input(type = "checkbox", id = "hide_entrants", name = "hide_entrants", checked? = ctx.field_value("hide_entrants").map_or(event.hide_entrants, |value| value == "on"));
-                            : help::label("hide_entrants", "Hide Entrants");
-                        });
-
-                        : form_field("start_delay", &mut errors, html! {
-                            : help::label("start_delay", "Start Delay (seconds)");
-                            input(type = "number", id = "start_delay", name = "start_delay", value = ctx.field_value("start_delay").unwrap_or(&event.start_delay.to_string()), style = "width: 100%; max-width: 600px;");
-                        });
-
-                        : form_field("start_delay_open", &mut errors, html! {
-                            : help::label("start_delay_open", "Start Delay Open (seconds)");
-                            input(type = "text", id = "start_delay_open", name = "start_delay_open", value = ctx.field_value("start_delay_open").unwrap_or(
-                                &event.start_delay_open.map(|d| d.to_string()).unwrap_or_default()
-                            ), style = "width: 100%; max-width: 600px;");
-                            label(class = "help") : " (Leave empty to use same as Start Delay)";
-                        });
-
-                        : form_field("restrict_chat_in_qualifiers", &mut errors, html! {
-                            input(type = "checkbox", id = "restrict_chat_in_qualifiers", name = "restrict_chat_in_qualifiers", checked? = ctx.field_value("restrict_chat_in_qualifiers").map_or(event.restrict_chat_in_qualifiers, |value| value == "on"));
-                            : help::label("restrict_chat_in_qualifiers", "Restrict Chat in Qualifiers");
-                        });
-
-                        : form_field("preroll_mode", &mut errors, html! {
-                            : help::label("preroll_mode", "Preroll Mode");
-                            select(id = "preroll_mode", name = "preroll_mode", style = "width: 100%; max-width: 600px;") {
-                                @for (val, label) in &[("none", "None"), ("short", "Short"), ("medium", "Medium"), ("long", "Long")] {
-                                    option(value = val, selected? = ctx.field_value("preroll_mode").map_or(&*event.preroll_mode == *val, |v| v == *val)) : *label;
-                                }
-                            }
-                        });
-
-                        : form_field("spoiler_unlock", &mut errors, html! {
-                            : help::label("spoiler_unlock", "Spoiler Log Unlock");
-                            select(id = "spoiler_unlock", name = "spoiler_unlock", style = "width: 100%; max-width: 600px;") {
-                                @for (val, label) in &[("never", "Never"), ("after", "After race"), ("immediately", "Immediately")] {
-                                    option(value = val, selected? = ctx.field_value("spoiler_unlock").map_or(&*event.spoiler_unlock == *val, |v| v == *val)) : *label;
-                                }
-                            }
-                        });
-
-
-
-                        : form_field("startgg_bracket_draft_seeding", &mut errors, html! {
-                            input(type = "checkbox", id = "startgg_bracket_draft_seeding", name = "startgg_bracket_draft_seeding", checked? = ctx.field_value("startgg_bracket_draft_seeding").map_or(ctx.field_value("display_name").is_none() && event.startgg_bracket_draft_seeding, |value| value == "on"));
-                            : help::label("startgg_bracket_draft_seeding", "Use start.gg bracket seeds for draft priority in elimination matches");
-                        });
-
-                        : form_field("startgg_double_rr", &mut errors, html! {
-                            input(type = "checkbox", id = "startgg_double_rr", name = "startgg_double_rr", checked? = ctx.field_value("startgg_double_rr").map_or(event.startgg_double_rr, |value| value == "on"));
-                            : help::label("startgg_double_rr", "start.gg double round-robin mode");
-                            label(class = "help") : " (When enabled with a start.gg round-robin best-of-1 bracket, HTH schedules 2 games per set and force-closes the start.gg set after both are played.)";
-                        });
-
-                        : form_field("startgg_rr_play_all", &mut errors, html! {
-                            input(type = "checkbox", id = "startgg_rr_play_all", name = "startgg_rr_play_all", checked? = ctx.field_value("startgg_rr_play_all").map_or(event.startgg_rr_play_all, |value| value == "on"));
-                            : help::label("startgg_rr_play_all", "Play all three games in start.gg round-robin BO3 sets");
-                            label(class = "help") : " (Requires game 3 even at 2–0. Configure those pools as best-of-3 on start.gg.)";
-                        });
-
-                        : form_field("is_live_event", &mut errors, html! {
-                            input(type = "checkbox", id = "is_live_event", name = "is_live_event", checked? = ctx.field_value("is_live_event").map_or(event.is_live_event, |value| value == "on"));
-                            : help::label("is_live_event", "Is Live Event");
-                            label(class = "help") : " (In-person event: scheduled races after the event starts send notifications instead of creating racetime.gg rooms.)";
-                        });
-
-                        h3 : "Seed Generation";
-
-                        : form_field("rando_version_json", &mut errors, html! {
-                            : help::label("rando_version_json", "Randomizer Version (JSON)");
-                            textarea(id = "rando_version_json", name = "rando_version_json", rows = "8", style = "font-family: monospace; width: 100%; max-width: 800px;") {
-                                : ctx.field_value("rando_version_json").unwrap_or(&rando_version_string);
-                            }
-                            p(class = "help") : "Randomizer version config as JSON. Leave empty to clear.";
-                            details {
-                                summary : "Examples";
-                                pre(style = "font-size: 13px; background: #2d2d2d; color: #f8f8f2; padding: 12px; border-radius: 4px; overflow-x: auto;") {
-                                    : "// TWW randomizer build:\n{\n  \"type\": \"tww\",\n  \"identifier\": \"dev_tanjo3.1.10.5\",\n  \"githubUrl\": \"https://github.com/tanjo3/wwrando/releases/tag/dev_tanjo3.1.10.5\",\n  \"trackerLink\": \"wooferzfg.me/tww-rando-tracker/miniblins\"\n}\n\n// OoTR pinned version:\n{ \"type\": \"pinned\", \"version\": \"8.3.16 f.1\" }\n\n// OoTR latest branch:\n{ \"type\": \"latest\", \"branch\": \"dev\" }";
-                                }
-                            }
-                        });
-
+                        h3(id = "setup-seeds") : "Seed generation";
                         : form_field("seed_gen_type", &mut errors, html! {
                             : help::label("seed_gen_type", "Seed Gen Type");
-                            select(id = "seed_gen_type", name = "seed_gen_type", style = "width: 100%; max-width: 600px;") {
+                            select(id = "seed_gen_type", name = "seed_gen_type") {
                                 option(value = "", selected? = ctx.field_value("seed_gen_type").map_or(seed_gen_type_str.is_none(), |v| v.is_empty())) : "None (manual / external)";
                                 @for (val, label) in &[
                                     ("alttpr_dr", "ALTTPR Door Rando (stable)"),
@@ -674,7 +638,35 @@ async fn setup_form(
                             label(class = "help") : "Choose OWR (regular build) for /opt/owr or OWR (tournament build) for /opt/owr_tourney. The selection applies to this event's live, async and practice seeds. Both accept the same JSON structure; use settings supported by the installed build. Door Rando (stable) keeps the existing installation; Door Rando (latest) uses /opt/alttpr_latest with the same source and settings options.";
                             p(class = "help") : "For pooled qualifiers, configure each mode's generator and baseline settings on the Qualifiers page after creating the event. Existing pooled OWR modes also use the tournament build. A branch name in Seed Config JSON does not switch installations.";
                         });
-
+                        : form_field("rando_version_json", &mut errors, html! {
+                            : help::label("rando_version_json", "Randomizer Version (JSON)");
+                            textarea(id = "rando_version_json", name = "rando_version_json", rows = "8") {
+                                : ctx.field_value("rando_version_json").unwrap_or(&rando_version_string);
+                            }
+                            p(class = "help") : "Randomizer version config as JSON. Leave empty to clear.";
+                            details {
+                                summary : "Examples";
+                                pre(style = "font-size: 13px; background: #2d2d2d; color: #f8f8f2; padding: 12px; border-radius: 4px; overflow-x: auto;") {
+                                    : "// TWW randomizer build:\n{\n  \"type\": \"tww\",\n  \"identifier\": \"dev_tanjo3.1.10.5\",\n  \"githubUrl\": \"https://github.com/tanjo3/wwrando/releases/tag/dev_tanjo3.1.10.5\",\n  \"trackerLink\": \"wooferzfg.me/tww-rando-tracker/miniblins\"\n}\n\n// OoTR pinned version:\n{ \"type\": \"pinned\", \"version\": \"8.3.16 f.1\" }\n\n// OoTR latest branch:\n{ \"type\": \"latest\", \"branch\": \"dev\" }";
+                                }
+                            }
+                        });
+                        : form_field("preroll_mode", &mut errors, html! {
+                            : help::label("preroll_mode", "Preroll Mode");
+                            select(id = "preroll_mode", name = "preroll_mode") {
+                                @for (val, label) in &[("none", "None"), ("short", "Short"), ("medium", "Medium"), ("long", "Long")] {
+                                    option(value = val, selected? = ctx.field_value("preroll_mode").map_or(&*event.preroll_mode == *val, |v| v == *val)) : *label;
+                                }
+                            }
+                        });
+                        : form_field("spoiler_unlock", &mut errors, html! {
+                            : help::label("spoiler_unlock", "Spoiler Log Unlock");
+                            select(id = "spoiler_unlock", name = "spoiler_unlock") {
+                                @for (val, label) in &[("never", "Never"), ("after", "After race"), ("immediately", "Immediately")] {
+                                    option(value = val, selected? = ctx.field_value("spoiler_unlock").map_or(&*event.spoiler_unlock == *val, |v| v == *val)) : *label;
+                                }
+                            }
+                        });
                         : form_field("choice_resolution", &mut errors, html! {
                             label(for = "choice_resolution") : "Resolve random player choices";
                             select(id = "choice_resolution", name = "choice_resolution") {
@@ -684,25 +676,24 @@ async fn setup_form(
                             }
                             p(class = "help") : "For MMR, OWR and Door Rando mutual choices. Each game's result is saved and reused for all rooms and seed rerolls. Scheduling threads always show agreed settings and rules; only creation/import also reveals random results there. Room opening posts in each race room or private async thread; without a room it falls back to seed reveal. Seed reveal posts settings beside the seed, separately for each async participant. This selector sets choice_resolution in Seed Config JSON; changing it affects only unresolved races.";
                         });
-
                         : guides::seed_config();
                         : form_field("seed_config", &mut errors, html! {
                             : help::label("seed_config", "Seed Config JSON");
-                            textarea(id = "seed_config", name = "seed_config", rows = "6", style = "font-family: monospace; width: 100%; max-width: 800px;") {
+                            textarea(id = "seed_config", name = "seed_config", rows = "6") {
                                 : ctx.field_value("seed_config").unwrap_or(&seed_config_string);
                             }
                             label(class = "help") : " (JSON config for the seed gen type. Leave empty if not applicable.)";
                         });
                         : form_field("round_modes", &mut errors, round_modes::editor(&ctx, event.round_modes.as_ref()));
-                    }, errors.clone(), "Save Basic Info");
+                    }, errors.clone(), "Save Event Settings");
 
-                    h3 : "Enter Flow Configuration";
+                    h3(id = "setup-entry") : "Enter flow";
                     : guides::enter_flow();
 
                     : full_form(uri!(update_enter_flow(event.series, &*event.event)), csrf, html! {
                         : form_field("enter_flow_json", &mut errors, html! {
                             : help::label("enter_flow_json", "Enter Flow JSON");
-                            textarea(id = "enter_flow_json", name = "enter_flow_json", rows = "10", style = "font-family: monospace; width: 100%; max-width: 800px;") {
+                            textarea(id = "enter_flow_json", name = "enter_flow_json", rows = "10") {
                                 : ctx.field_value("enter_flow_json").unwrap_or(&enter_flow_string);
                             }
                             p(class = "help") : "Configure the signup requirements as JSON. Leave empty for no requirements.";
@@ -710,61 +701,67 @@ async fn setup_form(
                         });
                     }, errors.clone(), "Save Enter Flow");
 
-                    h3 : "Organizer Management";
+                    @if access == SetupAccess::Admin {
+                        h3(id = "setup-organizers") : "Organizer management";
 
-                    : full_form(uri!(add_organizer(event.series, &*event.event)), csrf, html! {
-                        : form_field("organizer", &mut errors, html! {
-                            : help::label("organizer", "Add Organizer");
-                            div(class = "autocomplete-container", style = "width: 100%; max-width: 600px;") {
-                                input(type = "text", id = "organizer", name = "organizer", autocomplete = "off", style = "width: 100%;");
-                                div(id = "organizer-suggestions", class = "suggestions", style = "display: none;") {}
-                            }
-                        });
-                    }, errors.clone(), "Add Organizer");
+                        : full_form(uri!(add_organizer(event.series, &*event.event)), csrf, html! {
+                            : form_field("organizer", &mut errors, html! {
+                                : help::label("organizer", "Add Organizer");
+                                div(class = "autocomplete-container") {
+                                    input(type = "text", id = "organizer", name = "organizer", autocomplete = "off");
+                                    div(id = "organizer-suggestions", class = "suggestions", style = "display: none;") {}
+                                }
+                            });
+                        }, errors.clone(), "Add Organizer");
 
-                    h3 : "Current Organizers";
-                    @if let Ok(organizers) = event.organizers(&mut transaction).await {
-                        @if organizers.is_empty() {
-                            p : "No organizers assigned.";
-                        } else {
-                            ul {
-                                @for organizer in organizers {
-                                    li {
-                                        : organizer;
-                                        : " ";
-                                        form(method = "post", action = uri!(remove_organizer(event.series, &*event.event, organizer.id))) {
-                                            input(type = "hidden", name = "csrf", value = csrf.as_ref().map(|t| t.authenticity_token().to_string()).unwrap_or_default());
-                                            button(type = "submit", onclick = "return confirm('Remove this organizer?')") : "Remove";
+                        h4 : "Current organizers";
+                        @if let Ok(organizers) = event.organizers(&mut transaction).await {
+                            @if organizers.is_empty() {
+                                p : "No organizers assigned.";
+                            } else {
+                                ul {
+                                    @for organizer in organizers {
+                                        li {
+                                            : organizer;
+                                            : " ";
+                                            form(method = "post", action = uri!(remove_organizer(event.series, &*event.event, organizer.id))) {
+                                                input(type = "hidden", name = "csrf", value = csrf.as_ref().map(|t| t.authenticity_token().to_string()).unwrap_or_default());
+                                                button(type = "submit", onclick = "return confirm('Remove this organizer?')") : "Remove";
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    h3 : "Copy organizers from another event";
-                    : full_form(uri!(copy_organizers(event.series, &*event.event)), csrf, html! {
-                        : form_field("source_event", &mut errors, html! {
-                            : help::label("copy_source_event", "Copy organizers from:");
-                            select(id = "copy_source_event", name = "source_event") {
-                                option(value = "") : "-- Select event --";
-                                @for ev in &all_events {
-                                    @if !(ev.series == event.series && ev.event == *event.event) {
-                                        option(value = format!("{}/{}", ev.series.slug(), ev.event)) {
-                                            : format!("{} / {}", ev.series.display_name(), ev.display_name);
+                        h4 : "Copy organizers from another event";
+                        @let all_events = sqlx::query!(
+                            r#"SELECT series AS "series: crate::series::Series", event, display_name FROM events ORDER BY series, event"#
+                        ).fetch_all(&mut *transaction).await?;
+                        : full_form(uri!(copy_organizers(event.series, &*event.event)), csrf, html! {
+                            : form_field("source_event", &mut errors, html! {
+                                : help::label("copy_source_event", "Copy organizers from:");
+                                select(id = "copy_source_event", name = "source_event") {
+                                    option(value = "") : "-- Select event --";
+                                    @for ev in &all_events {
+                                        @if !(ev.series == event.series && ev.event == *event.event) {
+                                            option(value = format!("{}/{}", ev.series.slug(), ev.event)) {
+                                                : format!("{} / {}", ev.series.display_name(), ev.display_name);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            label(class = "help") : "All organizers from the selected event will be added to this event. Existing organizers are kept.";
-                        });
-                    }, errors.clone(), "Copy Organizers");
+                                label(class = "help") : "All organizers from the selected event will be added to this event. Existing organizers are kept.";
+                            });
+                        }, errors.clone(), "Copy Organizers");
+                        script(src = static_url!("user-search.js")) {}
+                    }
                 }
             }
         } else {
             html! {
                 article {
-                    p : "You must be a global admin or an admin for this event's game to access this page.";
+                    p : SETUP_DENIED;
                 }
             }
         }
@@ -791,7 +788,6 @@ async fn setup_form(
         html! {
             : header;
             : content;
-            script(src = static_url!("user-search.js")) {}
             script(src = static_url!("round-modes.js")) {}
             script(src = static_url!("qualifier-score-config.js")) {}
             script(src = static_url!("setting-help.js")) {}
@@ -921,10 +917,8 @@ pub(crate) async fn post(
                 "This event has ended and can no longer be configured",
             ));
         }
-        if !can_manage_series(&mut transaction, &me, event_data.series).await? {
-            form.context.push_error(form::Error::validation(
-                "You must be a global admin or an admin for this event's game to configure this event.",
-            ));
+        if setup_access(&mut transaction, &me, &event_data).await? == SetupAccess::Denied {
+            form.context.push_error(form::Error::validation(SETUP_DENIED));
         }
 
         if form.context.errors().next().is_some() {
@@ -1724,7 +1718,7 @@ pub(crate) async fn add_organizer(
         }
         if !can_manage_series(&mut transaction, &me, event_data.series).await? {
             form.context.push_error(form::Error::validation(
-                "You must be a global admin or an admin for this event's game to configure this event.",
+                ORGANIZER_MANAGEMENT_DENIED,
             ));
         }
 
@@ -1825,7 +1819,7 @@ pub(crate) async fn remove_organizer(
         }
         if !can_manage_series(&mut transaction, &me, event_data.series).await? {
             form.context.push_error(form::Error::validation(
-                "You must be a global admin or an admin for this event's game to configure this event.",
+                ORGANIZER_MANAGEMENT_DENIED,
             ));
         }
 
@@ -1904,7 +1898,7 @@ pub(crate) async fn copy_organizers(
         }
         if !can_manage_series(&mut transaction, &me, event_data.series).await? {
             form.context.push_error(form::Error::validation(
-                "You must be a global admin or an admin for this event's game to configure this event.",
+                ORGANIZER_MANAGEMENT_DENIED,
             ));
         }
         let (source_series, source_event_slug) =
@@ -1997,10 +1991,8 @@ pub(crate) async fn update_enter_flow(
                 "This event has ended and can no longer be configured",
             ));
         }
-        if !can_manage_series(&mut transaction, &me, event_data.series).await? {
-            form.context.push_error(form::Error::validation(
-                "You must be a global admin or an admin for this event's game to configure this event.",
-            ));
+        if setup_access(&mut transaction, &me, &event_data).await? == SetupAccess::Denied {
+            form.context.push_error(form::Error::validation(SETUP_DENIED));
         }
 
         if form.context.errors().next().is_some() {
